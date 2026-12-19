@@ -16,17 +16,10 @@ import {
 } from "./lib/keymap";
 import { computeLayout, noteName } from "./lib/notes";
 import { player } from "./player/player";
-import { createQuickPracticeSong, parseMidiFile, type Song } from "./player/song";
-import { GENRES, INSTRUMENT_DECAY, type GenreId } from "./studio/genres";
+import { parseMidiFile, type Song } from "./player/song";
+import { INSTRUMENT_DECAY } from "./studio/genres";
 import { Piano3DScene } from "./visual/Piano3DScene";
-import {
-    DEFAULT_PALETTE,
-    PALETTES,
-    PALETTE_ORDER,
-    VIEW_ORDER,
-    type CameraView,
-    type PaletteId,
-} from "./visual/themes";
+import { VIEW_ORDER, type CameraView } from "./visual/themes";
 
 function usePersisted<T extends string | boolean>(key: string, initial: T, valid: (v: unknown) => v is T) {
     const [v, setV] = useState<T>(() => {
@@ -51,7 +44,6 @@ function usePersisted<T extends string | boolean>(key: string, initial: T, valid
     return [v, setV] as const;
 }
 
-const isPalette = (v: unknown): v is PaletteId => (PALETTE_ORDER as readonly unknown[]).includes(v);
 const isView = (v: unknown): v is CameraView => (VIEW_ORDER as readonly unknown[]).includes(v);
 const isLabelMode = (v: unknown): v is KeyLabelMode => (KEY_LABEL_ORDER as readonly unknown[]).includes(v);
 
@@ -59,13 +51,9 @@ const noopOctave = () => {};
 
 export default function App() {
     const [panelOpen, setPanelOpen] = useState(false);
-    const [genre, setGenre] = useState<GenreId | null>(null);
     const [instrument, setInstrumentState] = useState<InstrumentId>("grand");
     const [volume, setVolume] = useState(0.92);
-    const [reverb, setReverb] = useState(0.42);
-    const [reverbDecay, setReverbDecay] = useState(2.5);
     const [labelMode, setLabelMode] = usePersisted<KeyLabelMode>("labelMode", "pc", isLabelMode);
-    const [palette, setPalette] = usePersisted<PaletteId>("palette3d", DEFAULT_PALETTE, isPalette);
     const [view, setView] = usePersisted<CameraView>("view3d", "studio", isView);
     const [pcLabels, setPcLabels] = useState<Record<string, string>>(() => fallbackLabels());
     const [dragging, setDragging] = useState(false);
@@ -74,7 +62,7 @@ export default function App() {
 
     const hostRef = useRef<HTMLDivElement>(null);
     const fileRef = useRef<HTMLInputElement>(null);
-    const initRef = useRef({ palette, view, labelMode });
+    const initRef = useRef({ view, labelMode });
 
     const midi = useSyncExternalStore(midiManager.subscribe, midiManager.getSnapshot);
     const [, bump] = useReducer((x: number) => x + 1, 0);
@@ -86,8 +74,6 @@ export default function App() {
 
     useEffect(() => audio.setInstrument(instrument), [instrument]);
     useEffect(() => audio.setVolume(volume), [volume]);
-    useEffect(() => audio.setReverb(reverb), [reverb]);
-    useEffect(() => audio.setReverbDecay(reverbDecay), [reverbDecay, instrument]);
 
     useEffect(() => {
         detectLayoutLabels().then(l => l && setPcLabels(l));
@@ -118,7 +104,6 @@ export default function App() {
     // Escena WebGL desacoplada de React (un único contexto, dispose completo al desmontar)
     useEffect(() => {
         const s = new Piano3DScene(hostRef.current!, layout, {
-            palette: initRef.current.palette,
             view: initRef.current.view,
             showLabels: initRef.current.labelMode !== "off",
         });
@@ -130,7 +115,6 @@ export default function App() {
         };
     }, [layout]);
 
-    useEffect(() => scene?.setPalette(palette), [scene, palette]);
     useEffect(() => scene?.setView(view), [scene, view]);
     useEffect(() => {
         if (!scene) return;
@@ -162,49 +146,14 @@ export default function App() {
         [loadSong],
     );
 
-    const applyGenre = useCallback(
-        (id: GenreId) => {
-            const g = GENRES[id];
-            setGenre(id);
-            setInstrumentState(g.instrument);
-            setReverb(g.reverb);
-            setReverbDecay(g.decay);
-            setPalette(g.palette);
-        },
-        [setPalette],
-    );
-
     const changeInstrument = useCallback((id: InstrumentId) => {
-        setGenre(null);
         setInstrumentState(id);
-        setReverbDecay(INSTRUMENT_DECAY[id]);
-    }, []);
-
-    const changePalette = useCallback(
-        (p: PaletteId) => {
-            setGenre(null);
-            setPalette(p);
-        },
-        [setPalette],
-    );
-
-    const changeReverb = useCallback((v: number) => {
-        setGenre(null);
-        setReverb(v);
+        audio.setReverbDecay(INSTRUMENT_DECAY[id]);
     }, []);
 
     const handleSustain = useCallback(() => {
         audio.setSustain(!audio.sustain);
     }, []);
-
-    const handleQuickPractice = useCallback(async () => {
-        const s = createQuickPracticeSong();
-        loadSong(s);
-        player.setLearnMode(true);
-        setError(null);
-        await audio.unlock();
-        await player.play();
-    }, [loadSong]);
 
     // Drag & Drop de .mid en toda la pantalla
     useEffect(() => {
@@ -246,7 +195,6 @@ export default function App() {
         };
     }, [handleFile]);
 
-    const pal = PALETTES[palette];
     const sustain = audio.sustain;
 
     return (
@@ -256,12 +204,12 @@ export default function App() {
                 className="fixed inset-0 z-0"
                 aria-label="Piano 3D de 61 teclas C2 a C7"
                 role="application"
+                onPointerDown={() => setPanelOpen(false)}
             />
 
             <TopBar
                 panelOpen={panelOpen}
                 onTogglePanel={() => setPanelOpen(v => !v)}
-                palette={palette}
                 midi={midi}
                 song={player.song}
                 playing={player.playing}
@@ -270,33 +218,27 @@ export default function App() {
                 scene={scene}
                 onOpenFile={() => fileRef.current?.click()}
                 onCloseSong={() => loadSong(null)}
+                onListen={() => player.setLearnMode(false)}
+                onLearn={() => {
+                    player.setLearnMode(true);
+                    if (!player.song) fileRef.current?.click();
+                }}
             />
 
             <StudioPanel
                 open={panelOpen}
                 onClose={() => setPanelOpen(false)}
-                palette={palette}
-                genre={genre}
-                onGenre={applyGenre}
                 instrument={instrument}
                 onInstrument={changeInstrument}
                 sustain={sustain}
                 onToggleSustain={handleSustain}
                 volume={volume}
                 onVolume={setVolume}
-                reverb={reverb}
-                onReverb={changeReverb}
                 midi={midi}
-                learnMode={player.learnMode}
-                onToggleLearnMode={() => player.toggleLearnMode()}
-                rate={player.rate}
-                onRate={r => player.setRate(r)}
-                onQuickPractice={() => void handleQuickPractice()}
                 labelMode={labelMode}
                 onLabelMode={setLabelMode}
                 view={view}
                 onView={setView}
-                onPalette={changePalette}
             />
 
             {error && (
@@ -319,10 +261,7 @@ export default function App() {
             {dragging && (
                 <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm">
                     <div className="text-center">
-                        <p className="text-lg font-medium tracking-tight" style={{ color: pal.uiBright }}>
-                            Suelta tu archivo .mid
-                        </p>
-                        <p className="mt-1 text-xs text-white/45">Se reproducirá al instante</p>
+                        <p className="text-lg font-medium tracking-tight text-emerald-200">Suelta tu archivo .mid</p>
                     </div>
                 </div>
             )}

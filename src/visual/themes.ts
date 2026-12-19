@@ -1,99 +1,45 @@
-// Paletas sobrias para la escena 3D (notas, luces, chispas) y la interfaz.
+// Transición cromática continua por registro, desde el grave profundo hasta el agudo coral.
+const NOTE_STOPS: readonly [number, string][] = [
+    [36, "#263caa"],
+    [47, "#465fe0"],
+    [48, "#176fbd"],
+    [59, "#28c5e5"],
+    [60, "#08a99c"],
+    [71, "#54d884"],
+    [72, "#c58a32"],
+    [83, "#efc35a"],
+    [84, "#df705f"],
+    [96, "#c86c9a"],
+];
 
-export type PaletteId = 'zafiro' | 'amatista' | 'ambar' | 'esmeralda';
-
-export const PALETTE_ORDER: readonly PaletteId[] = ['zafiro', 'amatista', 'ambar', 'esmeralda'] as const;
-export const DEFAULT_PALETTE: PaletteId = 'zafiro';
-
-export const PALETTE_LABEL: Record<PaletteId, string> = {
-  zafiro: 'Zafiro',
-  amatista: 'Amatista',
-  ambar: 'Ámbar',
-  esmeralda: 'Esmeralda',
+const midiColor = (midi: number) => {
+    const clamped = Math.max(36, Math.min(96, midi));
+    let i = 0;
+    while (i < NOTE_STOPS.length - 2 && clamped > NOTE_STOPS[i + 1][0]) i++;
+    const [fromMidi, fromHex] = NOTE_STOPS[i];
+    const [toMidi, toHex] = NOTE_STOPS[i + 1];
+    const t = (clamped - fromMidi) / (toMidi - fromMidi);
+    const from = [1, 3, 5].map(offset => parseInt(fromHex.slice(offset, offset + 2), 16));
+    const to = [1, 3, 5].map(offset => parseInt(toHex.slice(offset, offset + 2), 16));
+    return `#${from
+        .map((value, channel) =>
+            Math.round(value + (to[channel] - value) * t)
+                .toString(16)
+                .padStart(2, "0"),
+        )
+        .join("")}`;
 };
 
-export interface ScenePalette {
-  id: PaletteId;
-  name: string;
-  /** Color principal de notas (mano derecha / teclas blancas). */
-  note: string;
-  /** Color secundario de notas (mano izquierda / teclas negras). */
-  note2: string;
-  /** Núcleo luminoso interior de las notas. */
-  core: string;
-  /** Chispas: tono claro y tono rico. */
-  sparkA: string;
-  sparkB: string;
-  /** Luz dinámica que cae sobre el teclado y el lacado. */
-  light: string;
-  /** Tokens de interfaz. */
-  ui: string;
-  uiBright: string;
-}
+export const NOTE_COLORS: readonly string[] = Array.from({ length: 61 }, (_, i) => midiColor(i + 36));
+export const noteColor = (midi: number) => NOTE_COLORS[Math.max(0, Math.min(60, Math.round(midi) - 36))];
 
-export const PALETTES: Record<PaletteId, ScenePalette> = {
-  zafiro: {
-    id: 'zafiro',
-    name: 'Zafiro / Hielo',
-    note: '#38bdf8',
-    note2: '#60a5fa',
-    core: '#ffffff',
-    sparkA: '#ffffff',
-    sparkB: '#fde68a',
-    light: '#7dd3fc',
-    ui: '#38bdf8',
-    uiBright: '#bae6fd',
-  },
-  amatista: {
-    id: 'amatista',
-    name: 'Amatista',
-    note: '#a855f7',
-    note2: '#e879f9',
-    core: '#faf5ff',
-    sparkA: '#fde68a',
-    sparkB: '#f59e0b',
-    light: '#c084fc',
-    ui: '#c084fc',
-    uiBright: '#f5d0fe',
-  },
-  ambar: {
-    id: 'ambar',
-    name: 'Ámbar Estudio',
-    note: '#f59e0b',
-    note2: '#fbbf24',
-    core: '#fffbeb',
-    sparkA: '#fff7ed',
-    sparkB: '#f97316',
-    light: '#fbbf24',
-    ui: '#fbbf24',
-    uiBright: '#fde68a',
-  },
-  esmeralda: {
-    id: 'esmeralda',
-    name: 'Esmeralda',
-    note: '#10b981',
-    note2: '#34d399',
-    core: '#ecfdf5',
-    sparkA: '#ffffff',
-    sparkB: '#6ee7b7',
-    light: '#34d399',
-    ui: '#10b981',
-    uiBright: '#a7f3d0',
-  },
-};
-
-export function nextPaletteId(id: PaletteId): PaletteId {
-  const i = PALETTE_ORDER.indexOf(id);
-  return PALETTE_ORDER[(i + 1) % PALETTE_ORDER.length];
-}
-
-export type CameraView = 'studio' | 'low' | 'top';
-export const VIEW_ORDER: readonly CameraView[] = ['studio', 'low', 'top'] as const;
+export type CameraView = "studio" | "low" | "top";
+export const VIEW_ORDER: readonly CameraView[] = ["studio", "low", "top"] as const;
 export const VIEW_LABEL: Record<CameraView, string> = {
-  studio: '3D Estudio',
-  low: '3D Bajo',
-  top: 'Cenital',
+    studio: "3D Estudio",
+    low: "3D Bajo",
+    top: "Cenital",
 };
 export function nextView(v: CameraView): CameraView {
-  return VIEW_ORDER[(VIEW_ORDER.indexOf(v) + 1) % VIEW_ORDER.length];
+    return VIEW_ORDER[(VIEW_ORDER.indexOf(v) + 1) % VIEW_ORDER.length];
 }

@@ -1,224 +1,271 @@
 @import "tailwindcss";
 
 :root {
-  color-scheme: dark;
+    color-scheme: dark;
 }
 
 @layer base {
-  html,
-  body {
-    margin: 0;
-    padding: 0;
-    width: 100%;
-    height: 100%;
-    overflow: hidden;
-    background-color: #000000;
-    color: #ffffff;
-    font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-  }
+    html,
+    body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background-color: #000000;
+        color: #ffffff;
+        font-family:
+            Inter,
+            ui-sans-serif,
+            system-ui,
+            -apple-system,
+            BlinkMacSystemFont,
+            "Segoe UI",
+            Roboto,
+            sans-serif;
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+    }
 }
 
 /* Franja superior tipo consola de estudio (plana, sin cápsulas) */
 .console-bar {
-  will-change: transform, opacity;
-  transition:
-    transform 260ms ease-out,
-    opacity 220ms ease-out;
+    will-change: transform, opacity;
+    transition:
+        transform 260ms ease-out,
+        opacity 220ms ease-out;
 }
 .console-bar.is-hidden {
-  transform: translateY(-100%);
-  opacity: 0;
-  pointer-events: none;
-  transition:
-    transform 620ms ease,
-    opacity 620ms ease;
+    transform: translateY(-100%);
+    opacity: 0;
+    pointer-events: none;
+    transition:
+        transform 620ms ease,
+        opacity 620ms ease;
 }
 .console-bar nav {
-  scrollbar-width: none;
+    scrollbar-width: none;
 }
 .console-bar nav::-webkit-scrollbar {
-  display: none;
+    display: none;
+}
+
+@media (max-width: 640px) {
+    .console-bar nav {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 0.25rem 0.4rem;
+    }
+    .console-bar nav > div:first-child {
+        grid-column: 1 / -1;
+        width: 100%;
+    }
+    .console-bar nav > div:nth-child(2) {
+        grid-column: 1;
+    }
+    .console-bar nav > div:nth-child(2):empty {
+        display: none;
+    }
+    .console-bar nav > div:nth-child(3) {
+        grid-column: 2;
+        margin-left: 0;
+        justify-self: end;
+    }
+    .console-btn {
+        padding-right: 0.4rem;
+        padding-left: 0.4rem;
+    }
 }
 
 .console-btn {
-  display: inline-flex;
-  align-items: center;
-  height: 2.25rem;
-  padding: 0 0.7rem;
-  flex-shrink: 0;
-  white-space: nowrap;
-  color: rgba(255, 255, 255, 0.62);
-  font-weight: 450;
-  letter-spacing: 0.01em;
-  background: transparent;
-  border: 0;
-  border-radius: 0;
-  cursor: pointer;
-  transition: color 140ms ease;
+    display: inline-flex;
+    align-items: center;
+    height: 2.5rem;
+    padding: 0 0.7rem;
+    flex-shrink: 0;
+    white-space: nowrap;
+    color: rgba(255, 255, 255, 0.62);
+    font-weight: 450;
+    letter-spacing: 0.01em;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    cursor: pointer;
+    transition: color 140ms ease;
 }
 .console-btn:hover {
-  color: rgba(255, 255, 255, 0.95);
+    color: rgba(255, 255, 255, 0.95);
 }
 .console-btn.is-active {
-  color: rgba(255, 255, 255, 0.95);
+    color: rgba(255, 255, 255, 0.95);
 }
 .console-btn:focus-visible {
-  outline: 1px solid rgba(255, 255, 255, 0.35);
-  outline-offset: -4px;
+    outline: 1px solid rgba(255, 255, 255, 0.35);
+    outline-offset: -4px;
 }
 
 .console-sep {
-  width: 1px;
-  height: 12px;
-  flex-shrink: 0;
-  background: rgba(255, 255, 255, 0.1);
+    width: 1px;
+    height: 12px;
+    flex-shrink: 0;
+    background: rgba(255, 255, 255, 0.1);
 }
 
 .console-row {
-  display: flex;
-  align-items: center;
-  width: 100%;
-  min-width: 0;
-  padding: 0.35rem 0.4rem;
-  text-align: left;
-  color: rgba(255, 255, 255, 0.7);
-  border-left: 1px solid transparent;
-  transition: color 140ms ease, background-color 140ms ease;
+    display: flex;
+    align-items: center;
+    width: 100%;
+    min-width: 0;
+    padding: 0.35rem 0.4rem;
+    text-align: left;
+    color: rgba(255, 255, 255, 0.7);
+    border-left: 1px solid transparent;
+    transition:
+        color 140ms ease,
+        background-color 140ms ease;
 }
 .console-row:hover {
-  color: #fff;
-  background: rgba(255, 255, 255, 0.04);
+    color: #fff;
+    background: rgba(255, 255, 255, 0.04);
 }
 .console-row.is-selected {
-  color: #fff;
-  border-left-color: rgb(52, 211, 153);
+    color: #fff;
+    border-left-color: rgb(52, 211, 153);
 }
 
 /* Panel lateral de estudio (estilo DAW, tipografía sobria sin cápsulas) */
 .studio-panel {
-  will-change: transform, translate;
-  transition:
-    transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
-    translate 320ms cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: transform, translate;
+    transition:
+        transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+        translate 320ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .studio-scroll {
-  scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
 }
 .studio-scroll::-webkit-scrollbar {
-  width: 4px;
+    width: 4px;
 }
 .studio-scroll::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.12);
 }
 
 .studio-opt {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.35rem;
-  height: 1.9rem;
-  padding: 0 0.4rem;
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  background: rgba(255, 255, 255, 0.015);
-  color: rgba(255, 255, 255, 0.52);
-  font-size: 10.5px;
-  font-weight: 450;
-  letter-spacing: 0.01em;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    color 140ms ease,
-    background-color 140ms ease,
-    border-color 140ms ease;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.35rem;
+    height: 2.25rem;
+    padding: 0 0.4rem;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    background: rgba(255, 255, 255, 0.015);
+    color: rgba(255, 255, 255, 0.52);
+    font-size: 10.5px;
+    font-weight: 450;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+        color 140ms ease,
+        background-color 140ms ease,
+        border-color 140ms ease;
 }
 .studio-opt:hover {
-  color: rgba(255, 255, 255, 0.9);
-  background: rgba(255, 255, 255, 0.04);
+    color: rgba(255, 255, 255, 0.9);
+    background: rgba(255, 255, 255, 0.04);
 }
 .studio-opt:focus-visible {
-  outline: 1px solid rgba(255, 255, 255, 0.35);
-  outline-offset: 1px;
+    outline: 1px solid rgba(255, 255, 255, 0.35);
+    outline-offset: 1px;
 }
 
 .studio-select {
-  width: 100%;
-  height: 2rem;
-  padding: 0 0.5rem;
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  background: rgba(255, 255, 255, 0.03);
-  color: rgba(255, 255, 255, 0.82);
-  font-size: 11px;
-  outline: none;
-  cursor: pointer;
-  transition: border-color 140ms ease, background-color 140ms ease;
+    width: 100%;
+    height: 2.25rem;
+    padding: 0 0.5rem;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: rgba(255, 255, 255, 0.03);
+    color: rgba(255, 255, 255, 0.82);
+    font-size: 11px;
+    outline: none;
+    cursor: pointer;
+    transition:
+        border-color 140ms ease,
+        background-color 140ms ease;
 }
 .studio-select:hover,
 .studio-select:focus-visible {
-  border-color: rgba(255, 255, 255, 0.22);
-  background: rgba(255, 255, 255, 0.05);
+    border-color: rgba(255, 255, 255, 0.22);
+    background: rgba(255, 255, 255, 0.05);
 }
 .studio-select option {
-  background: #0b0d12;
-  color: #e5e7eb;
+    background: #0b0d12;
+    color: #e5e7eb;
 }
 .studio-select:disabled {
-  opacity: 0.5;
-  cursor: default;
+    opacity: 0.5;
+    cursor: default;
 }
 
 .studio-range {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 100%;
-  height: 16px;
-  background: transparent;
-  cursor: pointer;
-  --range-color: #38bdf8;
-  --range-pct: 50%;
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 16px;
+    background: transparent;
+    cursor: pointer;
+    --range-color: #38bdf8;
+    --range-pct: 50%;
 }
 .studio-range::-webkit-slider-runnable-track {
-  height: 2px;
-  background: linear-gradient(
-    to right,
-    var(--range-color) 0%,
-    var(--range-color) var(--range-pct),
-    rgba(255, 255, 255, 0.13) var(--range-pct),
-    rgba(255, 255, 255, 0.13) 100%
-  );
+    height: 2px;
+    background: linear-gradient(
+        to right,
+        var(--range-color) 0%,
+        var(--range-color) var(--range-pct),
+        rgba(255, 255, 255, 0.13) var(--range-pct),
+        rgba(255, 255, 255, 0.13) 100%
+    );
 }
 .studio-range::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 9px;
-  height: 9px;
-  margin-top: -3.5px;
-  border: 0;
-  border-radius: 1px;
-  background: var(--range-color);
-  box-shadow: 0 0 8px color-mix(in srgb, var(--range-color) 65%, transparent);
+    -webkit-appearance: none;
+    appearance: none;
+    width: 9px;
+    height: 9px;
+    margin-top: -3.5px;
+    border: 0;
+    border-radius: 1px;
+    background: var(--range-color);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--range-color) 65%, transparent);
 }
 .studio-range::-moz-range-track {
-  height: 2px;
-  background: linear-gradient(
-    to right,
-    var(--range-color) 0%,
-    var(--range-color) var(--range-pct),
-    rgba(255, 255, 255, 0.13) var(--range-pct),
-    rgba(255, 255, 255, 0.13) 100%
-  );
+    height: 2px;
+    background: linear-gradient(
+        to right,
+        var(--range-color) 0%,
+        var(--range-color) var(--range-pct),
+        rgba(255, 255, 255, 0.13) var(--range-pct),
+        rgba(255, 255, 255, 0.13) 100%
+    );
 }
 .studio-range::-moz-range-thumb {
-  width: 9px;
-  height: 9px;
-  border: 0;
-  border-radius: 1px;
-  background: var(--range-color);
-  box-shadow: 0 0 8px color-mix(in srgb, var(--range-color) 65%, transparent);
+    width: 9px;
+    height: 9px;
+    border: 0;
+    border-radius: 1px;
+    background: var(--range-color);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--range-color) 65%, transparent);
 }
 .studio-range:focus-visible {
-  outline: 1px solid rgba(255, 255, 255, 0.25);
-  outline-offset: 2px;
+    outline: 1px solid rgba(255, 255, 255, 0.25);
+    outline-offset: 2px;
+}
+
+@media (max-width: 640px) {
+    .console-btn {
+        padding-right: 0.4rem;
+        padding-left: 0.4rem;
+        font-size: 10.5px;
+    }
 }

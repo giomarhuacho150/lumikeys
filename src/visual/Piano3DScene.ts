@@ -7,7 +7,7 @@ import type { KeyLabelMode } from "../lib/keymap";
 import { noteName, type KeyboardLayout } from "../lib/notes";
 import { player } from "../player/player";
 import type { Song, SongNote } from "../player/song";
-import { DEFAULT_PALETTE, PALETTES, type CameraView, type PaletteId, type ScenePalette } from "./themes";
+import { noteColor, type CameraView } from "./themes";
 
 // ---------------------------------------------------------------------------
 // Dimensiones físicas (1 unidad = paso de una tecla blanca ≈ 2.3 cm)
@@ -179,7 +179,7 @@ export class Piano3DScene {
     private envTex: THREE.Texture;
 
     private layout: KeyboardLayout;
-    private palette: ScenePalette;
+    private noteColors = new Map<number, THREE.Color>();
     private keys: Key3D[] = [];
     private keyByMidi = new Map<number, Key3D>();
     private keyMeshes: THREE.Mesh[] = [];
@@ -225,7 +225,9 @@ export class Piano3DScene {
         vy: new Float32Array(MAX_SPARKS),
         age: new Float32Array(MAX_SPARKS),
         life: new Float32Array(MAX_SPARKS),
-        mix: new Float32Array(MAX_SPARKS),
+        cr: new Float32Array(MAX_SPARKS),
+        cg: new Float32Array(MAX_SPARKS),
+        cb: new Float32Array(MAX_SPARKS),
     };
     private sparkCursor = 0;
 
@@ -267,23 +269,16 @@ export class Piano3DScene {
     private tmpC = new THREE.Color();
     private tmpC2 = new THREE.Color();
     private ndc = new THREE.Vector2();
-    private colNote = new THREE.Color();
-    private colNote2 = new THREE.Color();
-    private colCore = new THREE.Color();
-    private colLight = new THREE.Color();
-    private colSparkA = new THREE.Color();
-    private colSparkB = new THREE.Color();
     private black = new THREE.Color(0, 0, 0);
     private lightOrder: Key3D[] = [];
 
     constructor(
         container: HTMLElement,
         layout: KeyboardLayout,
-        opts: { palette?: PaletteId; view?: CameraView; showLabels?: boolean; labels?: Map<number, string> } = {},
+        opts: { view?: CameraView; showLabels?: boolean; labels?: Map<number, string> } = {},
     ) {
         this.container = container;
         this.layout = layout;
-        this.palette = PALETTES[opts.palette ?? DEFAULT_PALETTE] ?? PALETTES[DEFAULT_PALETTE];
         this.view = opts.view ?? "studio";
         this.halfWidth = layout.whiteCount / 2;
 
@@ -355,7 +350,6 @@ export class Piano3DScene {
         this.buildSparks();
         this.buildWords();
         this.buildTargetTags();
-        this.applyPalette();
         if (opts.labels) this.setLabels(opts.labels);
         this.setLabelsVisible(opts.showLabels ?? true);
 
@@ -642,6 +636,9 @@ export class Piano3DScene {
                 level: 0,
                 flash: 0,
             };
+            const color = new THREE.Color(noteColor(k.midi));
+            this.noteColors.set(k.midi, color);
+            mat.emissive.copy(color);
             this.keys.push(key);
             this.keyByMidi.set(k.midi, key);
             this.keyMeshes.push(mesh);
@@ -804,27 +801,6 @@ export class Piano3DScene {
     // =========================================================================
     // API PÚBLICA
     // =========================================================================
-
-    setPalette(id: PaletteId) {
-        const next = PALETTES[id];
-        if (!next || next.id === this.palette.id) return;
-        this.palette = next;
-        this.applyPalette();
-    }
-
-    private applyPalette() {
-        const p = this.palette;
-        this.colNote.set(p.note);
-        this.colNote2.set(p.note2);
-        this.colCore.set(p.core);
-        this.colLight.set(p.light);
-        this.colSparkA.set(p.sparkA);
-        this.colSparkB.set(p.sparkB);
-        for (const l of this.lights) l.color.copy(this.colLight);
-        this.hitLineMat.color.copy(this.colNote);
-        for (const k of this.keys) k.mat.emissive.copy(this.colLight);
-        this.tagsDirty = true;
-    }
 
     setView(view: CameraView) {
         this.view = view;
@@ -1039,11 +1015,12 @@ export class Piano3DScene {
         const key = this.keyByMidi.get(midi);
         if (!key) return;
         key.flash = Math.max(key.flash, Math.min(1.2, strength));
-        this.spawnSparks(key.x, key.black ? BLACK_W : WHITE_W, Math.round(20 + strength * 14), strength);
+        this.spawnSparks(midi, key.x, key.black ? BLACK_W : WHITE_W, Math.round(20 + strength * 14), strength);
     }
 
-    private spawnSparks(x: number, w: number, count: number, strength: number) {
+    private spawnSparks(midi: number, x: number, w: number, count: number, strength: number) {
         const s = this.sp;
+        const color = this.noteColors.get(midi)!;
         for (let n = 0; n < count; n++) {
             const i = this.sparkCursor;
             this.sparkCursor = (this.sparkCursor + 1) % MAX_SPARKS;
@@ -1059,7 +1036,9 @@ export class Piano3DScene {
             s.z[i] = s.cz[i];
             s.age[i] = 0;
             s.life[i] = 0.65 + Math.random() * 0.95;
-            s.mix[i] = Math.random();
+            s.cr[i] = color.r;
+            s.cg[i] = color.g;
+            s.cb[i] = color.b;
         }
     }
 
@@ -1089,9 +1068,10 @@ export class Piano3DScene {
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.font = "600 62px Inter, ui-sans-serif, system-ui, sans-serif";
-        ctx.shadowColor = this.palette.ui;
+        const color = noteColor(midi);
+        ctx.shadowColor = color;
         ctx.shadowBlur = 22;
-        ctx.fillStyle = this.palette.uiBright;
+        ctx.fillStyle = color;
         ctx.fillText(text, 256, 66);
         ctx.shadowBlur = 0;
         ctx.fillText(text, 256, 66);
@@ -1298,7 +1278,7 @@ export class Piano3DScene {
             this.tmpS.set(3.0 + lv * 2.0, 1, 2.4 + lv * 1.65);
             this.tmpM.compose(this.tmpP, this.tmpQ.identity(), this.tmpS);
             this.keyHalo.setMatrixAt(n, this.tmpM);
-            this.tmpC.copy(this.colLight).multiplyScalar(lv * (isTarget ? 0.95 : 0.72));
+            this.tmpC.copy(this.noteColors.get(k.midi)!).multiplyScalar(lv * (isTarget ? 0.95 : 0.72));
             this.keyHalo.setColorAt(n, this.tmpC);
             n++;
         }
@@ -1320,6 +1300,7 @@ export class Piano3DScene {
                 continue;
             }
             l.position.set(k.x, DECK_Y + 0.85, 0.55);
+            l.color.copy(this.noteColors.get(k.midi)!);
             l.intensity = Math.min(1.3, k.level) * 9;
         }
     }
@@ -1350,7 +1331,7 @@ export class Piano3DScene {
         this.tmpM.compose(this.tmpP, q, this.tmpS);
         this.core.setMatrixAt(i, this.tmpM);
         this.tmpC2
-            .copy(this.colCore)
+            .set(0xffffff)
             .lerp(color, active ? 0.15 : 0.45)
             .multiplyScalar((active ? 1.6 : 0.7) * fade);
         this.core.setColorAt(i, this.tmpC2);
@@ -1384,16 +1365,7 @@ export class Piano3DScene {
                 const back = Math.max(far - 2, HIT_Z - (end - t) * SONG_SPEED);
                 if (front <= back - 0.01 && !active) continue;
                 const fade = smooth(far, far + 7, front);
-                this.pushNote(
-                    n++,
-                    key.x,
-                    front,
-                    back,
-                    key.black,
-                    note.hand === 1 ? this.colNote2 : this.colNote,
-                    active,
-                    fade,
-                );
+                this.pushNote(n++, key.x, front, back, key.black, this.noteColors.get(note.midi)!, active, fade);
             }
         } else {
             const keep: Ribbon[] = [];
@@ -1406,16 +1378,7 @@ export class Piano3DScene {
                 if (!key) continue;
                 const back = Math.max(far - 2, HIT_Z - (now - r.start) * FREE_SPEED);
                 const fade = smooth(far, far + 10, front);
-                this.pushNote(
-                    n++,
-                    key.x,
-                    front,
-                    back,
-                    key.black,
-                    key.black ? this.colNote2 : this.colNote,
-                    r.end === null,
-                    fade,
-                );
+                this.pushNote(n++, key.x, front, back, key.black, this.noteColors.get(r.midi)!, r.end === null, fade);
             }
             this.ribbons = keep.length > 500 ? keep.slice(-500) : keep;
         }
@@ -1436,17 +1399,11 @@ export class Piano3DScene {
         const ca = col.array as Float32Array;
         const aa = alpha.array as Float32Array;
         const sa = size.array as Float32Array;
-        const A = this.colSparkA;
-        const B = this.colSparkB;
-
         // Emisión continua más densa mientras se sostienen notas o se espera un objetivo
         for (const k of this.keys) {
             const waitingTarget = player.learnMode && player.waitingFor.has(k.midi);
-            if (
-                (noteBus.isDown(k.midi) || this.songActive.has(k.midi) || waitingTarget) &&
-                Math.random() < dt * 16
-            ) {
-                this.spawnSparks(k.x, k.black ? BLACK_W : WHITE_W, waitingTarget ? 2 : 3, 0.58);
+            if ((noteBus.isDown(k.midi) || this.songActive.has(k.midi) || waitingTarget) && Math.random() < dt * 16) {
+                this.spawnSparks(k.midi, k.x, k.black ? BLACK_W : WHITE_W, waitingTarget ? 2 : 3, 0.58);
             }
         }
 
@@ -1467,10 +1424,10 @@ export class Piano3DScene {
             pa[i * 3] = s.x[i];
             pa[i * 3 + 1] = s.y[i];
             pa[i * 3 + 2] = s.z[i];
-            const m = s.mix[i];
-            ca[i * 3] = A.r + (B.r - A.r) * m;
-            ca[i * 3 + 1] = A.g + (B.g - A.g) * m;
-            ca[i * 3 + 2] = A.b + (B.b - A.b) * m;
+            const brightness = 1.15 - p * 0.3;
+            ca[i * 3] = s.cr[i] * brightness;
+            ca[i * 3 + 1] = s.cg[i] * brightness;
+            ca[i * 3 + 2] = s.cb[i] * brightness;
             const fadeIn = p < 0.08 ? p / 0.08 : 1;
             aa[i] = p >= 1 ? 0 : fadeIn * Math.pow(1 - p, 1.5);
             sa[i] = 0.082 * (1 - p * 0.45);
@@ -1485,7 +1442,7 @@ export class Piano3DScene {
         const ctx = tag.canvas.getContext("2d")!;
         const W = 512;
         const H = 192;
-        const p = this.palette;
+        const color = noteColor(midi);
         const pc = this.pcLabels.get(midi);
         const letters = noteName(midi, "letters", true);
         const solfege = noteName(midi, "solfege", true);
@@ -1521,12 +1478,12 @@ export class Piano3DScene {
         ctx.fillStyle = "rgba(8, 10, 15, 0.92)";
         ctx.fill();
         ctx.lineWidth = 7;
-        ctx.strokeStyle = p.ui;
-        ctx.shadowColor = p.ui;
+        ctx.strokeStyle = color;
+        ctx.shadowColor = color;
         ctx.shadowBlur = 22;
         ctx.stroke();
         ctx.shadowBlur = 0;
-        ctx.strokeStyle = p.uiBright;
+        ctx.strokeStyle = color;
         ctx.lineWidth = 2;
         ctx.stroke();
 
@@ -1537,14 +1494,14 @@ export class Piano3DScene {
         const mainY = secondary ? 78 : 100;
         ctx.font = `700 ${size}px Inter, ui-sans-serif, system-ui, sans-serif`;
         ctx.fillStyle = "#ffffff";
-        ctx.shadowColor = p.ui;
+        ctx.shadowColor = color;
         ctx.shadowBlur = 18;
         ctx.fillText(primary, W / 2, mainY);
         ctx.shadowBlur = 0;
         ctx.fillText(primary, W / 2, mainY);
         if (secondary) {
             ctx.font = "600 42px Inter, ui-sans-serif, system-ui, sans-serif";
-            ctx.fillStyle = p.uiBright;
+            ctx.fillStyle = color;
             ctx.fillText(secondary, W / 2, 147);
         }
         tag.tex.needsUpdate = true;
