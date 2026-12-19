@@ -22,7 +22,7 @@ const BLACK_Y = WHITE_H - 0.12;
 const PRESS_ANGLE_WHITE = 0.085;
 const PRESS_ANGLE_BLACK = 0.09;
 
-const DECK_Y = 1.0; // altura del plano lacado trasero por donde viajan las notas
+const DECK_Y = 1.0; // altura de referencia de la pista de notas
 const HIT_Z = -0.55; // línea de impacto justo detrás del fieltro
 const TRACK_L = 40; // longitud visible de la pista
 const SONG_SPEED = 9; // unidades/seg (canción .mid / Modo Aprender)
@@ -149,6 +149,94 @@ function makeRadialTexture(): THREE.CanvasTexture {
     return t;
 }
 
+function makeSoftHorizonTexture(): THREE.CanvasTexture {
+    const W = 8;
+    const H = 64;
+    const [canvas, ctx] = makeCanvas(W, H);
+    const image = ctx.createImageData(W, H);
+    for (let y = 0; y < H; y++) {
+        const v = y / (H - 1);
+        const alpha = Math.exp(-Math.pow((v - 0.5) / 0.28, 2)) * 150;
+        for (let x = 0; x < W; x++) {
+            const i = (y * W + x) * 4;
+            image.data[i] = 255;
+            image.data[i + 1] = 255;
+            image.data[i + 2] = 255;
+            image.data[i + 3] = Math.round(alpha);
+        }
+    }
+    ctx.putImageData(image, 0, 0);
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    return texture;
+}
+
+const MIST_VERTEX_SHADER = /* glsl */ `
+varying vec2 vUv;
+void main() {
+    vUv = uv;
+    gl_Position = vec4(position.xy, 0.999, 1.0);
+}
+`;
+
+const MIST_FRAGMENT_SHADER = /* glsl */ `
+uniform float uTime;
+uniform float uAspect;
+uniform vec3 uNoteColor;
+uniform float uNoteMix;
+varying vec2 vUv;
+
+float hash(vec2 p) {
+    p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
+    return fract(sin(p.x + p.y) * 43758.5453);
+}
+
+float noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+        mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x),
+        f.y
+    );
+}
+
+float fbm(vec2 p) {
+    float value = 0.0;
+    float amplitude = 0.5;
+    mat2 rotation = mat2(1.6, 1.2, -1.2, 1.6);
+    for (int octave = 0; octave < 4; octave++) {
+        value += amplitude * noise(p);
+        p = rotation * p + vec2(17.3, 9.2);
+        amplitude *= 0.5;
+    }
+    return value;
+}
+
+void main() {
+    float time = uTime * 0.035;
+    vec2 p = (vUv - 0.5) * vec2(uAspect, 1.0) * 2.2;
+    vec2 warp = vec2(
+        fbm(p * 0.72 + vec2(time * 0.55, -time * 0.22)),
+        fbm(p * 0.72 + vec2(8.7 - time * 0.18, 3.4 + time * 0.38))
+    );
+    float field = fbm(p * 1.28 + warp * 1.7 + vec2(-time * 0.16, time * 0.11));
+    float clouds = smoothstep(0.45, 0.70, field);
+
+    vec2 edge = min(vUv, 1.0 - vUv);
+    float vignette = smoothstep(0.0, 0.13, edge.x) * smoothstep(0.0, 0.11, edge.y);
+    float pianoHorizon = exp(-pow((vUv.y - 0.28) / 0.15, 2.0));
+    float alpha = (clouds * 0.14 + clouds * pianoHorizon * 0.025) * vignette;
+    vec3 pearl = vec3(0.78, 0.82, 0.88);
+    pearl = mix(pearl, uNoteColor, uNoteMix * pianoHorizon * 0.14);
+
+    gl_FragColor = vec4(pearl, min(alpha, 0.17));
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+}
+`;
+
 /** Parchea MeshStandardMaterial para que el emissive se module por instanceColor. */
 function patchInstancedEmissive(mat: THREE.MeshStandardMaterial) {
     mat.onBeforeCompile = shader => {
@@ -205,6 +293,7 @@ export class Piano3DScene {
     private halo!: THREE.InstancedMesh;
     private keyHalo!: THREE.InstancedMesh;
     private hitLineMat!: THREE.MeshBasicMaterial;
+    private mistMat!: THREE.ShaderMaterial;
 
     // Luces dinámicas reciclables
     private lights: THREE.PointLight[] = [];
@@ -303,6 +392,7 @@ export class Piano3DScene {
 
         this.scene.background = new THREE.Color(0x000000);
         this.scene.fog = new THREE.Fog(0x000000, 40, 90);
+        this.buildAtmosphere();
 
         // Entorno de estudio para reflejos especulares del lacado
         this.pmrem = new THREE.PMREMGenerator(this.renderer);
@@ -401,21 +491,37 @@ export class Piano3DScene {
         }
     }
 
+    private buildAtmosphere() {
+        this.mistMat = new THREE.ShaderMaterial({
+            uniforms: {
+                uTime: { value: 0 },
+                uAspect: { value: this.camera.aspect },
+                uNoteColor: { value: new THREE.Color(0xffffff) },
+                uNoteMix: { value: 0 },
+            },
+            vertexShader: MIST_VERTEX_SHADER,
+            fragmentShader: MIST_FRAGMENT_SHADER,
+            transparent: true,
+            depthTest: true,
+            depthWrite: false,
+            fog: false,
+            side: THREE.DoubleSide,
+        });
+        const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.mistMat);
+        mesh.renderOrder = -100;
+        mesh.frustumCulled = false;
+        this.scene.add(mesh);
+    }
+
     private lacquer() {
-        // Mate-satinado: más rugosidad y menos metal para eliminar reflejos duros en la tapa
-        return new THREE.MeshStandardMaterial({ color: 0x0a0a0c, roughness: 0.4, metalness: 0.06 });
+        return new THREE.MeshStandardMaterial({ color: 0x080809, roughness: 0.82, metalness: 0 });
     }
 
     private buildChassis() {
         const hw = this.halfWidth;
         const lac = this.lacquer();
 
-        // Plano lacado trasero (pista de notas)
-        const deck = new THREE.Mesh(new THREE.BoxGeometry(hw * 2 + 3.4, 1.6, TRACK_L + 6), lac);
-        deck.position.set(0, DECK_Y - 0.8, -0.26 - (TRACK_L + 6) / 2);
-        this.scene.add(deck);
-
-        // Panel frontal biselado del plano trasero (canto pulido justo tras el fieltro)
+        // Listón trasero compacto pegado al fieltro
         const lip = new THREE.Mesh(new RoundedBoxGeometry(hw * 2 + 3.4, 0.5, 0.6, 3, 0.12), lac);
         lip.position.set(0, DECK_Y - 0.22, -0.55);
         this.scene.add(lip);
@@ -454,11 +560,12 @@ export class Piano3DScene {
         body.position.set(0, -1.7, (WHITE_L + 0.75 - 3.45) / 2);
         this.scene.add(body);
 
-        // Línea de impacto sutil y guías de octava sobre el lacado
+        // Línea de horizonte difusa sobre el borde trasero de las teclas
         this.hitLineMat = new THREE.MeshBasicMaterial({
             color: 0xffffff,
+            map: makeSoftHorizonTexture(),
             transparent: true,
-            opacity: 0.32,
+            opacity: 0.22,
             blending: THREE.AdditiveBlending,
             depthWrite: false,
         });
@@ -467,20 +574,6 @@ export class Piano3DScene {
         hit.position.set(0, DECK_Y + 0.004, HIT_Z);
         hit.renderOrder = 1;
         this.scene.add(hit);
-
-        const pts: number[] = [];
-        for (const k of this.layout.keys) {
-            if (k.black || k.midi % 12 !== 0) continue;
-            const x = k.x * this.layout.whiteCount - hw;
-            pts.push(x, DECK_Y + 0.003, HIT_Z - 0.1, x, DECK_Y + 0.003, -TRACK_L);
-        }
-        const lg = new THREE.BufferGeometry();
-        lg.setAttribute("position", new THREE.Float32BufferAttribute(pts, 3));
-        const lanes = new THREE.LineSegments(
-            lg,
-            new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.05, depthWrite: false }),
-        );
-        this.scene.add(lanes);
     }
 
     private whiteKeyGeometry(cutL: number, cutR: number, cache: Map<string, THREE.BufferGeometry>) {
@@ -917,6 +1010,7 @@ export class Piano3DScene {
         this.camera.aspect = w / h;
         this.camera.fov = w / h < 1 ? 46 : FOV;
         this.camera.updateProjectionMatrix();
+        this.mistMat.uniforms.uAspect.value = w / h;
         this.camTargets = {
             studio: this.solveCam(VIEW_ELEV.studio),
             low: this.solveCam(VIEW_ELEV.low),
@@ -1015,7 +1109,7 @@ export class Piano3DScene {
         const key = this.keyByMidi.get(midi);
         if (!key) return;
         key.flash = Math.max(key.flash, Math.min(1.2, strength));
-        this.spawnSparks(midi, key.x, key.black ? BLACK_W : WHITE_W, Math.round(20 + strength * 14), strength);
+        this.spawnSparks(midi, key.x, key.black ? BLACK_W : WHITE_W, Math.round(24 + strength * 14), strength);
     }
 
     private spawnSparks(midi: number, x: number, w: number, count: number, strength: number) {
@@ -1035,7 +1129,7 @@ export class Piano3DScene {
             s.y[i] = DECK_Y + 0.08;
             s.z[i] = s.cz[i];
             s.age[i] = 0;
-            s.life[i] = 0.65 + Math.random() * 0.95;
+            s.life[i] = 0.8 + Math.random();
             s.cr[i] = color.r;
             s.cg[i] = color.g;
             s.cb[i] = color.b;
@@ -1117,6 +1211,7 @@ export class Piano3DScene {
     }
 
     private update(dt: number, now: number) {
+        this.mistMat.uniforms.uTime.value += dt;
         player.tick();
         const song = player.song;
         if (song !== this.songRef) {
@@ -1292,6 +1387,19 @@ export class Piano3DScene {
         order.length = 0;
         for (const k of this.keys) if (k.level > 0.03) order.push(k);
         order.sort((a, b) => b.level - a.level);
+        this.tmpC.setRGB(0, 0, 0);
+        let tintWeight = 0;
+        for (const k of order) {
+            const weight = Math.min(1, k.level);
+            const tone = this.noteColors.get(k.midi)!;
+            this.tmpC.r += tone.r * weight;
+            this.tmpC.g += tone.g * weight;
+            this.tmpC.b += tone.b * weight;
+            tintWeight += weight;
+        }
+        if (tintWeight > 0) this.tmpC.multiplyScalar(1 / tintWeight);
+        this.mistMat.uniforms.uNoteColor.value.copy(tintWeight > 0 ? this.tmpC : this.black);
+        this.mistMat.uniforms.uNoteMix.value = Math.min(1, tintWeight / 1.5);
         for (let i = 0; i < LIGHT_POOL; i++) {
             const l = this.lights[i];
             const k = order[i];
@@ -1429,8 +1537,8 @@ export class Piano3DScene {
             ca[i * 3 + 1] = s.cg[i] * brightness;
             ca[i * 3 + 2] = s.cb[i] * brightness;
             const fadeIn = p < 0.08 ? p / 0.08 : 1;
-            aa[i] = p >= 1 ? 0 : fadeIn * Math.pow(1 - p, 1.5);
-            sa[i] = 0.082 * (1 - p * 0.45);
+            aa[i] = p >= 1 ? 0 : fadeIn * Math.pow(1 - p, 1.65);
+            sa[i] = 0.095 * (1 - p * 0.42);
         }
         pos.needsUpdate = true;
         col.needsUpdate = true;
