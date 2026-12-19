@@ -48,6 +48,10 @@ class AudioEngine {
   private grandBus!: Tone.Gain;
   private feltBus!: Tone.Gain;
   private epBus!: Tone.Gain;
+  private grandVerb!: Tone.Reverb;
+  private feltVerb!: Tone.Reverb;
+  private epVerb!: Tone.Reverb;
+  private reverbAmount = 0.42;
 
   instrument: InstrumentId = 'grand';
   loadState: LoadState = 'loading';
@@ -72,25 +76,25 @@ class AudioEngine {
     const comp = new Tone.Compressor({ threshold: -14, ratio: 2.2, attack: 0.015, release: 0.22 }).connect(limiter);
 
     // --- Bus Grand Piano: presencia brillante, cuerpo grave y reverb cálida de sala de concierto
-    const grandVerb = new Tone.Reverb({ decay: 2.5, preDelay: 0.015, wet: 0.19 }).connect(comp);
+    this.grandVerb = new Tone.Reverb({ decay: 2.5, preDelay: 0.015, wet: 0.19 }).connect(comp);
     const grandEq = new Tone.EQ3({
       low: 1.5,
       mid: 0.4,
       high: 2.4,
       lowFrequency: 220,
       highFrequency: 2800,
-    }).connect(grandVerb);
+    }).connect(this.grandVerb);
     this.grandBus = new Tone.Gain(1.5).connect(grandEq);
 
     // --- Bus Felt Lo-Fi: paso bajo cálido + leve "wow" + reverb suave
-    const feltVerb = new Tone.Reverb({ decay: 3.6, preDelay: 0.02, wet: 0.34 }).connect(comp);
-    const feltFilter = new Tone.Filter({ type: 'lowpass', frequency: 1350, rolloff: -24, Q: 0.4 }).connect(feltVerb);
+    this.feltVerb = new Tone.Reverb({ decay: 3.6, preDelay: 0.02, wet: 0.34 }).connect(comp);
+    const feltFilter = new Tone.Filter({ type: 'lowpass', frequency: 1350, rolloff: -24, Q: 0.4 }).connect(this.feltVerb);
     const feltWow = new Tone.Vibrato({ frequency: 0.6, depth: 0.04, wet: 1 }).connect(feltFilter);
     this.feltBus = new Tone.Gain(1.25).connect(feltWow);
 
     // --- Bus Electric Piano: tremolo + chorus + reverb
-    const epVerb = new Tone.Reverb({ decay: 2.2, wet: 0.2 }).connect(comp);
-    const epChorus = new Tone.Chorus({ frequency: 0.8, delayTime: 3.5, depth: 0.35, wet: 0.35 }).connect(epVerb).start();
+    this.epVerb = new Tone.Reverb({ decay: 2.2, wet: 0.2 }).connect(comp);
+    const epChorus = new Tone.Chorus({ frequency: 0.8, delayTime: 3.5, depth: 0.35, wet: 0.35 }).connect(this.epVerb).start();
     const epTrem = new Tone.Tremolo({ frequency: 4.2, depth: 0.28, spread: 120 }).connect(epChorus).start();
     this.epBus = new Tone.Gain(0.9).connect(epTrem);
 
@@ -113,7 +117,31 @@ class AudioEngine {
     }).connect(this.grandBus);
     this.fallback.maxPolyphony = 48;
 
+    this.applyReverb();
     this.loadSamples();
+  }
+
+  private applyReverb() {
+    if (!this.initialized) return;
+    const a = Math.max(0, Math.min(1, this.reverbAmount));
+    this.grandVerb.wet.rampTo(a * 0.5, 0.08);
+    this.feltVerb.wet.rampTo(a * 0.72, 0.08);
+    this.epVerb.wet.rampTo(a * 0.5, 0.08);
+  }
+
+  /** Controla la mezcla de reverb (0..1) manteniendo el carácter de cada instrumento. */
+  setReverb(v01: number) {
+    this.init();
+    this.reverbAmount = Math.max(0, Math.min(1, v01));
+    this.applyReverb();
+  }
+
+  /** Ajusta el tamaño de sala (decay del convolver) del instrumento activo. */
+  setReverbDecay(decaySec: number) {
+    this.init();
+    const d = Math.max(0.6, Math.min(8, decaySec));
+    const verb = this.instrument === 'felt' ? this.feltVerb : this.instrument === 'epiano' ? this.epVerb : this.grandVerb;
+    if (Math.abs(Number(verb.decay) - d) > 0.05) verb.decay = d;
   }
 
   private loadSamples() {

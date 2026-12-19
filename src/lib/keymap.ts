@@ -5,6 +5,16 @@
 
 export type KeyMapMode = 'max' | 'real';
 
+/** Modo de etiquetas visibles sobre las teclas 3D. */
+export type KeyLabelMode = 'pc' | 'solfege' | 'letters' | 'off';
+export const KEY_LABEL_ORDER: readonly KeyLabelMode[] = ['pc', 'solfege', 'letters', 'off'] as const;
+export const KEY_LABEL_NAME: Record<KeyLabelMode, string> = {
+  pc: 'PC (1–M)',
+  solfege: 'Do-Re-Mi',
+  letters: 'C-D-E',
+  off: 'Oculto',
+};
+
 export const MAX_MIDI_LO = 36; // C2 (Do2)
 export const MAX_MIDI_HI = 96; // C7 (Do7)
 

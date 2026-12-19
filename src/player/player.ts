@@ -157,8 +157,8 @@ class SongPlayer {
     if (wasStarted) this.transport.pause();
     this.rate = rate;
     this.reschedule(songTime);
+    // Si estaba esperando una tecla, el reloj debe permanecer detenido hasta acertar.
     if (wasStarted && !wasWaiting) this.transport.start();
-    else if (wasWaiting && this.playing) this.transport.start();
     this.emit();
   }
 
@@ -201,7 +201,7 @@ class SongPlayer {
         this.onLearnHit?.(midi, this.streak, groupSize);
         if (this.playing) {
           void audio.unlock();
-          this.transport.start();
+          if (this.transport.state !== 'started') this.transport.start();
         }
       }
       this.emit();
@@ -242,7 +242,8 @@ class SongPlayer {
           }
         }
         if (pending.length) {
-          this.transport.pause();
+          // Congela por completo el reloj de la canción en el instante exacto del acorde.
+          if (this.transport.state === 'started') this.transport.pause();
           this.transport.seconds = t0 / this.rate;
           this.waitIdx = pending;
           this.waitGroupSize = group.length;
@@ -255,7 +256,8 @@ class SongPlayer {
       }
     }
 
-    if (t >= song.duration + 0.35) {
+    // Nunca detener la canción mientras el Modo Aprender espera una tecla.
+    if (this.waitingFor.size === 0 && this.time >= song.duration + 0.35) {
       this.stop();
     }
   }

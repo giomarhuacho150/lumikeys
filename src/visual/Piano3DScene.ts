@@ -3,7 +3,8 @@ import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import { audio } from "../audio/engine";
 import { notes as noteBus } from "../input/noteBus";
-import type { KeyboardLayout } from "../lib/notes";
+import type { KeyLabelMode } from "../lib/keymap";
+import { noteName, type KeyboardLayout } from "../lib/notes";
 import { player } from "../player/player";
 import type { Song, SongNote } from "../player/song";
 import { DEFAULT_PALETTE, PALETTES, type CameraView, type PaletteId, type ScenePalette } from "./themes";
@@ -29,9 +30,10 @@ const FREE_SPEED = 7; // unidades/seg (modo libre, notas que emergen)
 const NOTE_H = 0.26;
 
 const MAX_NOTES = 640;
-const MAX_SPARKS = 300;
+const MAX_SPARKS = 600;
 const LIGHT_POOL = 6;
 const WORD_POOL = 3;
+const TARGET_TAG_POOL = 12;
 
 const RELEASE_FADE_SEC = 0.28;
 const SUSTAIN_DECAY_SEC = 1.48;
@@ -77,6 +79,14 @@ interface Word {
     age: number;
     duration: number;
     x: number;
+    active: boolean;
+}
+
+interface TargetTag {
+    sprite: THREE.Sprite;
+    canvas: HTMLCanvasElement;
+    tex: THREE.CanvasTexture;
+    midi: number;
     active: boolean;
 }
 
@@ -175,11 +185,19 @@ export class Piano3DScene {
     private keyMeshes: THREE.Mesh[] = [];
     private halfWidth: number;
 
-    // Etiquetas PC
+    // Etiquetas sobre teclas (atlas 8x8: 61 celdas para las 61 teclas)
     private labelCanvas: HTMLCanvasElement;
     private labelTex: THREE.CanvasTexture;
     private labelMat: THREE.MeshBasicMaterial;
-    private whiteOrder: number[] = [];
+    private blackLabelMat: THREE.MeshBasicMaterial;
+    private labelOrder: number[] = [];
+    private labelMode: KeyLabelMode = "pc";
+    private pcLabels = new Map<number, string>();
+
+    // Etiquetas flotantes de objetivo (Modo Aprender)
+    private targetTags: TargetTag[] = [];
+    private activeTargets: number[] = [];
+    private tagsDirty = true;
 
     // Notas instanciadas
     private shell!: THREE.InstancedMesh;
@@ -303,7 +321,7 @@ export class Piano3DScene {
             }
         });
         this.scene.environment = this.envTex;
-        this.scene.environmentIntensity = 0.32;
+        this.scene.environmentIntensity = 0.22;
 
         [this.labelCanvas] = makeCanvas(1024, 1024);
         this.labelTex = new THREE.CanvasTexture(this.labelCanvas);
@@ -319,6 +337,16 @@ export class Piano3DScene {
             polygonOffsetFactor: -2,
             polygonOffsetUnits: -2,
         });
+        this.blackLabelMat = new THREE.MeshBasicMaterial({
+            map: this.labelTex,
+            color: 0xcbd5e1,
+            transparent: true,
+            opacity: 0.7,
+            depthWrite: false,
+            polygonOffset: true,
+            polygonOffsetFactor: -2,
+            polygonOffsetUnits: -2,
+        });
 
         this.buildLights();
         this.buildChassis();
@@ -326,6 +354,7 @@ export class Piano3DScene {
         this.buildNotes();
         this.buildSparks();
         this.buildWords();
+        this.buildTargetTags();
         this.applyPalette();
         if (opts.labels) this.setLabels(opts.labels);
         this.setLabelsVisible(opts.showLabels ?? true);
@@ -355,18 +384,19 @@ export class Piano3DScene {
     // =========================================================================
 
     private buildLights() {
-        this.scene.add(new THREE.HemisphereLight(0xdfe6ff, 0x050506, 0.45));
+        this.scene.add(new THREE.HemisphereLight(0xdfe6ff, 0x050506, 0.42));
 
-        const key = new THREE.DirectionalLight(0xfff3e6, 1.55);
-        key.position.set(-8, 16, 14);
+        // Luz principal desplazada a la izquierda para evitar el óvalo especular en la tapa derecha
+        const key = new THREE.DirectionalLight(0xfff3e6, 1.42);
+        key.position.set(-11, 18, 12);
         this.scene.add(key);
 
-        const fill = new THREE.DirectionalLight(0xcfdcff, 0.35);
-        fill.position.set(10, 6, 12);
+        const fill = new THREE.DirectionalLight(0xcfdcff, 0.24);
+        fill.position.set(9, 5, 10);
         this.scene.add(fill);
 
-        const rim = new THREE.DirectionalLight(0xbfd4ff, 0.55);
-        rim.position.set(3, 8, -14);
+        const rim = new THREE.DirectionalLight(0xbfd4ff, 0.42);
+        rim.position.set(2, 9, -15);
         this.scene.add(rim);
 
         for (let i = 0; i < LIGHT_POOL; i++) {
@@ -378,7 +408,8 @@ export class Piano3DScene {
     }
 
     private lacquer() {
-        return new THREE.MeshStandardMaterial({ color: 0x0a0a0c, roughness: 0.22, metalness: 0.15 });
+        // Mate-satinado: más rugosidad y menos metal para eliminar reflejos duros en la tapa
+        return new THREE.MeshStandardMaterial({ color: 0x0a0a0c, roughness: 0.4, metalness: 0.06 });
     }
 
     private buildChassis() {
@@ -542,17 +573,35 @@ export class Piano3DScene {
             return k ? (k.x + k.w / 2) * N - hw : null;
         };
 
-        let whiteIdx = 0;
+        let cellIdx = 0;
+        const applyCellUV = (geo: THREE.PlaneGeometry, cell: number) => {
+            const cx = cell % 8;
+            const cy = Math.floor(cell / 8);
+            const uv = geo.attributes.uv as THREE.BufferAttribute;
+            for (let i = 0; i < uv.count; i++) {
+                uv.setXY(i, (cx + uv.getX(i)) / 8, 1 - (cy + 1 - uv.getY(i)) / 8);
+            }
+        };
         for (const k of layout.keys) {
             const x = (k.x + k.w / 2) * N - hw;
             const group = new THREE.Group();
             let mesh: THREE.Mesh;
             let mat: THREE.MeshStandardMaterial;
             let label: THREE.Mesh | null = null;
+            const cell = cellIdx++;
             if (k.black) {
                 mat = blackBase.clone();
                 mesh = new THREE.Mesh(blackGeo, mat);
                 group.position.set(x, BLACK_Y, 0);
+
+                // Etiqueta clara sobre la cara superior de la tecla negra
+                const lg = new THREE.PlaneGeometry(0.3, 0.3);
+                applyCellUV(lg, cell);
+                lg.rotateX(-Math.PI / 2);
+                label = new THREE.Mesh(lg, this.blackLabelMat);
+                label.position.set(0, BLACK_H + 0.006, BLACK_L - 0.65);
+                label.renderOrder = 2;
+                group.add(label);
             } else {
                 const lb = layout.byMidi.get(k.midi - 1);
                 const rb = layout.byMidi.get(k.midi + 1);
@@ -565,23 +614,16 @@ export class Piano3DScene {
                 mesh = new THREE.Mesh(this.whiteKeyGeometry(cutL, cutR, cache), mat);
                 group.position.set(x, 0, 0);
 
-                // Etiqueta PC en la cara superior frontal (celda del atlas = índice de tecla blanca)
+                // Etiqueta en la cara superior frontal (celda del atlas = índice de tecla)
                 const lg = new THREE.PlaneGeometry(0.5, 0.5);
-                const cell = whiteIdx;
-                const cx = cell % 8;
-                const cy = Math.floor(cell / 8);
-                const uv = lg.attributes.uv as THREE.BufferAttribute;
-                for (let i = 0; i < uv.count; i++) {
-                    uv.setXY(i, (cx + uv.getX(i)) / 8, 1 - (cy + 1 - uv.getY(i)) / 8);
-                }
+                applyCellUV(lg, cell);
                 lg.rotateX(-Math.PI / 2);
                 label = new THREE.Mesh(lg, this.labelMat);
                 label.position.set(0, WHITE_H + 0.004, WHITE_L - 0.8);
                 label.renderOrder = 2;
                 group.add(label);
-                this.whiteOrder.push(k.midi);
-                whiteIdx++;
             }
+            this.labelOrder.push(k.midi);
             mesh.userData.midi = k.midi;
             group.add(mesh);
             this.scene.add(group);
@@ -736,6 +778,29 @@ export class Piano3DScene {
         }
     }
 
+    private buildTargetTags() {
+        for (let i = 0; i < TARGET_TAG_POOL; i++) {
+            const [canvas] = makeCanvas(512, 192);
+            const tex = new THREE.CanvasTexture(canvas);
+            tex.colorSpace = THREE.SRGBColorSpace;
+            tex.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
+            const mat = new THREE.SpriteMaterial({
+                map: tex,
+                transparent: true,
+                depthTest: false,
+                depthWrite: false,
+                opacity: 0,
+                fog: false,
+            });
+            const sprite = new THREE.Sprite(mat);
+            sprite.scale.set(1.87, 0.7, 1);
+            sprite.visible = false;
+            sprite.renderOrder = 12;
+            this.scene.add(sprite);
+            this.targetTags.push({ sprite, canvas, tex, midi: -1, active: false });
+        }
+    }
+
     // =========================================================================
     // API PÚBLICA
     // =========================================================================
@@ -758,6 +823,7 @@ export class Piano3DScene {
         for (const l of this.lights) l.color.copy(this.colLight);
         this.hitLineMat.color.copy(this.colNote);
         for (const k of this.keys) k.mat.emissive.copy(this.colLight);
+        this.tagsDirty = true;
     }
 
     setView(view: CameraView) {
@@ -768,7 +834,7 @@ export class Piano3DScene {
         for (const k of this.keys) if (k.label) k.label.visible = on;
     }
 
-    /** Redibuja el atlas HD de etiquetas (1–0, Q–P, A–L, Z–M) para las teclas blancas. */
+    /** Redibuja el atlas HD de etiquetas de todas las teclas (61 celdas 8x8). */
     setLabels(labels: Map<number, string>) {
         const ctx = this.labelCanvas.getContext("2d")!;
         const cell = 128;
@@ -776,15 +842,25 @@ export class Piano3DScene {
         ctx.fillStyle = "#ffffff";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        this.whiteOrder.forEach((midi, i) => {
+        this.labelOrder.forEach((midi, i) => {
             const txt = labels.get(midi);
             if (!txt) return;
             const cx = (i % 8) * cell + cell / 2;
             const cy = Math.floor(i / 8) * cell + cell / 2;
-            ctx.font = `600 ${txt.length > 1 ? 58 : 78}px Inter, ui-sans-serif, system-ui, sans-serif`;
+            const n = txt.length;
+            const size = n <= 1 ? 78 : n === 2 ? 60 : n === 3 ? 46 : 36;
+            ctx.font = `600 ${size}px Inter, ui-sans-serif, system-ui, sans-serif`;
             ctx.fillText(txt, cx, cy + 4);
         });
         this.labelTex.needsUpdate = true;
+        this.tagsDirty = true;
+    }
+
+    /** Información para las etiquetas flotantes del Modo Aprender (tecla PC + nota). */
+    setLearnLabelInfo(mode: KeyLabelMode, pcLabels: Map<number, string>) {
+        this.labelMode = mode;
+        this.pcLabels = pcLabels;
+        this.tagsDirty = true;
     }
 
     dispose() {
@@ -899,10 +975,16 @@ export class Piano3DScene {
     private onContextMenu = (e: Event) => e.preventDefault();
 
     private onPointerDown = (e: PointerEvent) => {
+        if (e.pointerType === "mouse" && e.button !== 0) return;
         const hit = this.pick(e.clientX, e.clientY);
         if (!hit) return;
         e.preventDefault();
         void audio.unlock();
+        try {
+            this.renderer.domElement.setPointerCapture(e.pointerId);
+        } catch {
+            /* algunos navegadores no permiten capturar en canvas */
+        }
         this.pointers.set(e.pointerId, hit.midi);
         noteBus.noteOn(hit.midi, hit.vel, "pointer");
     };
@@ -911,14 +993,12 @@ export class Piano3DScene {
         const cur = this.pointers.get(e.pointerId);
         if (cur === undefined) return;
         const hit = this.pick(e.clientX, e.clientY);
-        const next = hit ? hit.midi : null;
-        if (next === cur) return;
+        // Glissando suave: si el puntero cruza una rendija, mantiene la nota hasta la siguiente tecla.
+        if (!hit || hit.midi === cur) return;
+        e.preventDefault();
         noteBus.noteOff(cur);
-        if (next === null) this.pointers.delete(e.pointerId);
-        else {
-            this.pointers.set(e.pointerId, next);
-            noteBus.noteOn(next, hit!.vel, "pointer");
-        }
+        this.pointers.set(e.pointerId, hit.midi);
+        noteBus.noteOn(hit.midi, hit.vel, "pointer");
     };
 
     private onPointerHover = (e: PointerEvent) => {
@@ -959,7 +1039,7 @@ export class Piano3DScene {
         const key = this.keyByMidi.get(midi);
         if (!key) return;
         key.flash = Math.max(key.flash, Math.min(1.2, strength));
-        this.spawnSparks(key.x, key.black ? BLACK_W : WHITE_W, Math.round(10 + strength * 8), strength);
+        this.spawnSparks(key.x, key.black ? BLACK_W : WHITE_W, Math.round(20 + strength * 14), strength);
     }
 
     private spawnSparks(x: number, w: number, count: number, strength: number) {
@@ -967,18 +1047,18 @@ export class Piano3DScene {
         for (let n = 0; n < count; n++) {
             const i = this.sparkCursor;
             this.sparkCursor = (this.sparkCursor + 1) % MAX_SPARKS;
-            s.cx[i] = x + (Math.random() - 0.5) * w * 0.7;
-            s.cz[i] = HIT_Z + (Math.random() - 0.5) * 0.2;
+            s.cx[i] = x + (Math.random() - 0.5) * w * 0.8;
+            s.cz[i] = HIT_Z + (Math.random() - 0.5) * 0.28;
             s.ang[i] = Math.random() * Math.PI * 2;
-            s.angVel[i] = (2.4 + Math.random() * 3.2) * (Math.random() < 0.5 ? -1 : 1);
-            s.rad[i] = 0.02 + Math.random() * 0.06;
-            s.radVel[i] = 0.25 + Math.random() * 0.55 * strength;
-            s.vy[i] = 0.6 + Math.random() * 1.3 * strength;
+            s.angVel[i] = (3.0 + Math.random() * 4.4) * (Math.random() < 0.5 ? -1 : 1);
+            s.rad[i] = 0.025 + Math.random() * 0.075;
+            s.radVel[i] = 0.28 + Math.random() * 0.62 * strength;
+            s.vy[i] = 0.85 + Math.random() * 1.7 * strength;
             s.x[i] = s.cx[i];
-            s.y[i] = DECK_Y + 0.12;
+            s.y[i] = DECK_Y + 0.08;
             s.z[i] = s.cz[i];
             s.age[i] = 0;
-            s.life[i] = 0.55 + Math.random() * 0.8;
+            s.life[i] = 0.65 + Math.random() * 0.95;
             s.mix[i] = Math.random();
         }
     }
@@ -1119,6 +1199,7 @@ export class Piano3DScene {
         this.updateLights();
         this.updateNotes(song, t, now);
         this.updateSparks(dt);
+        this.updateTargetTags(now);
         this.updateWords(dt);
         this.prevSongTime = t;
     }
@@ -1182,7 +1263,8 @@ export class Piano3DScene {
                     else this.keyFades.delete(k.midi);
                 }
             }
-            if (waiting && waiting.has(k.midi)) level = Math.max(level, 0.3 + 0.4 * pulse);
+            const isTarget = !!waiting && waiting.has(k.midi);
+            if (isTarget) level = Math.max(level, 0.9 + 0.5 * pulse);
             k.flash = Math.max(0, k.flash - dt * 3.2);
             k.level = level + k.flash * 0.45;
 
@@ -1198,20 +1280,25 @@ export class Piano3DScene {
             }
             k.group.rotation.x = k.angle;
 
-            const ei = k.black ? k.level * 1.1 : k.level * 0.42;
+            const ei = isTarget
+                ? (0.95 + 0.65 * pulse) * (k.black ? 1.15 : 1)
+                : k.black
+                  ? k.level * 1.1
+                  : k.level * 0.42;
             if (Math.abs(k.mat.emissiveIntensity - ei) > 0.002) k.mat.emissiveIntensity = ei;
         }
 
-        // Halos aditivos sobre el plano lacado (detrás del fieltro) por tecla
+        // Aura radial suave en la base de cada tecla activa (halos aditivos sobre la tapa)
         let n = 0;
         for (const k of this.keys) {
             if (k.level < 0.01) continue;
             const lv = Math.min(1.3, k.level);
-            this.tmpP.set(k.x, DECK_Y + 0.006, HIT_Z - 0.35);
-            this.tmpS.set(2.4 + lv * 1.6, 1, 2.0 + lv * 1.4);
+            const isTarget = !!waiting && waiting.has(k.midi);
+            this.tmpP.set(k.x, DECK_Y + 0.006, HIT_Z - 0.22);
+            this.tmpS.set(3.0 + lv * 2.0, 1, 2.4 + lv * 1.65);
             this.tmpM.compose(this.tmpP, this.tmpQ.identity(), this.tmpS);
             this.keyHalo.setMatrixAt(n, this.tmpM);
-            this.tmpC.copy(this.colLight).multiplyScalar(lv * 0.55);
+            this.tmpC.copy(this.colLight).multiplyScalar(lv * (isTarget ? 0.95 : 0.72));
             this.keyHalo.setColorAt(n, this.tmpC);
             n++;
         }
@@ -1352,10 +1439,14 @@ export class Piano3DScene {
         const A = this.colSparkA;
         const B = this.colSparkB;
 
-        // Emisión continua suave mientras se sostienen notas
+        // Emisión continua más densa mientras se sostienen notas o se espera un objetivo
         for (const k of this.keys) {
-            if ((noteBus.isDown(k.midi) || this.songActive.has(k.midi)) && Math.random() < dt * 9) {
-                this.spawnSparks(k.x, k.black ? BLACK_W : WHITE_W, 1, 0.6);
+            const waitingTarget = player.learnMode && player.waitingFor.has(k.midi);
+            if (
+                (noteBus.isDown(k.midi) || this.songActive.has(k.midi) || waitingTarget) &&
+                Math.random() < dt * 16
+            ) {
+                this.spawnSparks(k.x, k.black ? BLACK_W : WHITE_W, waitingTarget ? 2 : 3, 0.58);
             }
         }
 
@@ -1366,13 +1457,13 @@ export class Piano3DScene {
             }
             s.age[i] += dt;
             const p = s.age[i] / s.life[i];
-            s.vy[i] += 2.4 * dt; // gravedad negativa
+            s.vy[i] += 0.72 * dt; // ascenso suave en torbellino
             s.y[i] += s.vy[i] * dt;
             s.ang[i] += s.angVel[i] * dt;
             s.rad[i] += s.radVel[i] * dt;
-            s.radVel[i] *= 1 - dt * 1.6;
+            s.radVel[i] *= 1 - dt * 1.35;
             s.x[i] = s.cx[i] + Math.cos(s.ang[i]) * s.rad[i];
-            s.z[i] = s.cz[i] + Math.sin(s.ang[i]) * s.rad[i] * 0.7;
+            s.z[i] = s.cz[i] + Math.sin(s.ang[i]) * s.rad[i] * 0.72;
             pa[i * 3] = s.x[i];
             pa[i * 3 + 1] = s.y[i];
             pa[i * 3 + 2] = s.z[i];
@@ -1382,12 +1473,137 @@ export class Piano3DScene {
             ca[i * 3 + 2] = A.b + (B.b - A.b) * m;
             const fadeIn = p < 0.08 ? p / 0.08 : 1;
             aa[i] = p >= 1 ? 0 : fadeIn * Math.pow(1 - p, 1.5);
-            sa[i] = 0.075 * (1 - p * 0.5);
+            sa[i] = 0.082 * (1 - p * 0.45);
         }
         pos.needsUpdate = true;
         col.needsUpdate = true;
         alpha.needsUpdate = true;
         size.needsUpdate = true;
+    }
+
+    private drawTargetTag(tag: TargetTag, midi: number) {
+        const ctx = tag.canvas.getContext("2d")!;
+        const W = 512;
+        const H = 192;
+        const p = this.palette;
+        const pc = this.pcLabels.get(midi);
+        const letters = noteName(midi, "letters", true);
+        const solfege = noteName(midi, "solfege", true);
+        let primary: string;
+        let secondary: string;
+        if (this.labelMode === "solfege") {
+            primary = solfege;
+            secondary = pc ?? letters;
+        } else if (this.labelMode === "letters") {
+            primary = letters;
+            secondary = pc ?? "";
+        } else if (this.labelMode === "off") {
+            primary = letters;
+            secondary = pc ?? "";
+        } else {
+            primary = pc ?? letters;
+            secondary = letters;
+        }
+
+        ctx.clearRect(0, 0, W, H);
+        const pad = 8;
+        const cut = 20;
+        ctx.beginPath();
+        ctx.moveTo(pad + cut, pad);
+        ctx.lineTo(W - pad - cut, pad);
+        ctx.lineTo(W - pad, pad + cut);
+        ctx.lineTo(W - pad, H - pad - cut);
+        ctx.lineTo(W - pad - cut, H - pad);
+        ctx.lineTo(pad + cut, H - pad);
+        ctx.lineTo(pad, H - pad - cut);
+        ctx.lineTo(pad, pad + cut);
+        ctx.closePath();
+        ctx.fillStyle = "rgba(8, 10, 15, 0.92)";
+        ctx.fill();
+        ctx.lineWidth = 7;
+        ctx.strokeStyle = p.ui;
+        ctx.shadowColor = p.ui;
+        ctx.shadowBlur = 22;
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = p.uiBright;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        const n = primary.length;
+        const size = n <= 1 ? 98 : n === 2 ? 80 : n === 3 ? 60 : 48;
+        const mainY = secondary ? 78 : 100;
+        ctx.font = `700 ${size}px Inter, ui-sans-serif, system-ui, sans-serif`;
+        ctx.fillStyle = "#ffffff";
+        ctx.shadowColor = p.ui;
+        ctx.shadowBlur = 18;
+        ctx.fillText(primary, W / 2, mainY);
+        ctx.shadowBlur = 0;
+        ctx.fillText(primary, W / 2, mainY);
+        if (secondary) {
+            ctx.font = "600 42px Inter, ui-sans-serif, system-ui, sans-serif";
+            ctx.fillStyle = p.uiBright;
+            ctx.fillText(secondary, W / 2, 147);
+        }
+        tag.tex.needsUpdate = true;
+    }
+
+    /** Etiquetas flotantes nítidas sobre la(s) tecla(s) objetivo del Modo Aprender. */
+    private updateTargetTags(now: number) {
+        const waiting = player.learnMode && player.song ? player.waitingFor : null;
+        const count = waiting ? waiting.size : 0;
+        let changed = this.tagsDirty;
+        if (count !== this.activeTargets.length) changed = true;
+        else if (waiting && count > 0) {
+            let idx = 0;
+            for (const m of waiting) {
+                if (this.activeTargets[idx] !== m) {
+                    changed = true;
+                    break;
+                }
+                idx++;
+            }
+        }
+        if (changed) {
+            this.tagsDirty = false;
+            this.activeTargets = waiting && count ? Array.from(waiting) : [];
+            for (const t of this.targetTags) {
+                t.active = false;
+                t.midi = -1;
+                t.sprite.visible = false;
+                (t.sprite.material as THREE.SpriteMaterial).opacity = 0;
+            }
+            const limit = Math.min(this.activeTargets.length, this.targetTags.length);
+            for (let i = 0; i < limit; i++) {
+                const midi = this.activeTargets[i];
+                const tag = this.targetTags[i];
+                tag.active = true;
+                tag.midi = midi;
+                tag.sprite.visible = true;
+                this.drawTargetTag(tag, midi);
+            }
+        }
+        if (!this.activeTargets.length) return;
+        const pulse = 0.5 + 0.5 * Math.sin(now * 5.2);
+        for (let i = 0; i < this.targetTags.length; i++) {
+            const tag = this.targetTags[i];
+            if (!tag.active) continue;
+            const key = this.keyByMidi.get(tag.midi);
+            if (!key) {
+                tag.sprite.visible = false;
+                continue;
+            }
+            const bob = Math.sin(now * 3.1 + i * 1.6) * 0.028;
+            const stagger = this.activeTargets.length > 1 ? (i % 2) * 0.58 + Math.floor(i / 2) * 0.42 : 0;
+            const y = (key.black ? 2.04 : 1.58) + stagger + bob;
+            const z = key.black ? BLACK_L * 0.72 : WHITE_L * 0.76;
+            tag.sprite.position.set(key.x, y, z);
+            const sc = 1 + 0.028 * pulse;
+            tag.sprite.scale.set(1.87 * sc, 0.7 * sc, 1);
+            (tag.sprite.material as THREE.SpriteMaterial).opacity = 0.9 + 0.1 * pulse;
+        }
     }
 
     private updateWords(dt: number) {

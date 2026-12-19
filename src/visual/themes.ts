@@ -1,9 +1,16 @@
-// Paletas sobrias para la escena 3D (notas, luces, chispas) y la franja superior.
+// Paletas sobrias para la escena 3D (notas, luces, chispas) y la interfaz.
 
-export type PaletteId = 'zafiro' | 'amatista' | 'ambar';
+export type PaletteId = 'zafiro' | 'amatista' | 'ambar' | 'esmeralda';
 
-export const PALETTE_ORDER: readonly PaletteId[] = ['zafiro', 'amatista', 'ambar'] as const;
+export const PALETTE_ORDER: readonly PaletteId[] = ['zafiro', 'amatista', 'ambar', 'esmeralda'] as const;
 export const DEFAULT_PALETTE: PaletteId = 'zafiro';
+
+export const PALETTE_LABEL: Record<PaletteId, string> = {
+  zafiro: 'Zafiro',
+  amatista: 'Amatista',
+  ambar: 'Ámbar',
+  esmeralda: 'Esmeralda',
+};
 
 export interface ScenePalette {
   id: PaletteId;
@@ -60,6 +67,18 @@ export const PALETTES: Record<PaletteId, ScenePalette> = {
     light: '#fbbf24',
     ui: '#fbbf24',
     uiBright: '#fde68a',
+  },
+  esmeralda: {
+    id: 'esmeralda',
+    name: 'Esmeralda',
+    note: '#10b981',
+    note2: '#34d399',
+    core: '#ecfdf5',
+    sparkA: '#ffffff',
+    sparkB: '#6ee7b7',
+    light: '#34d399',
+    ui: '#10b981',
+    uiBright: '#a7f3d0',
   },
 };
 

@@ -69,3 +69,18 @@ export const CheckIcon = (p: SVGProps<SVGSVGElement>) => (
     <path d="m5 12.5 4.5 4.5L19 7.5" />
   </svg>
 );
+
+export const SlidersIcon = (p: SVGProps<SVGSVGElement>) => (
+  <svg {...base(p)}>
+    <path d="M4 7h10M18 7h2M4 12h4M12 12h8M4 17h12M20 17h0" />
+    <circle cx="16" cy="7" r="1.8" />
+    <circle cx="10" cy="12" r="1.8" />
+    <circle cx="18" cy="17" r="1.8" />
+  </svg>
+);
+
+export const ChevronDownIcon = (p: SVGProps<SVGSVGElement>) => (
+  <svg {...base(p)}>
+    <path d="m6 9 6 6 6-6" />
+  </svg>
+);

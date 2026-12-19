@@ -1,26 +1,21 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { midiManager, type MidiSnapshot } from "../input/webmidi";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import type { MidiSnapshot } from "../input/webmidi";
 import { formatTime } from "../lib/notes";
 import { player } from "../player/player";
 import type { Song } from "../player/song";
 import type { Piano3DScene } from "../visual/Piano3DScene";
-import { PALETTES, VIEW_LABEL, type CameraView, type PaletteId } from "../visual/themes";
-import { CloseIcon, PauseIcon, PlayIcon } from "./icons";
-
-export type StudioInstrument = "grand" | "felt";
+import { PALETTES, type PaletteId } from "../visual/themes";
+import { CloseIcon, PauseIcon, PlayIcon, SlidersIcon } from "./icons";
 
 const SPEEDS = [0.5, 0.75, 1, 1.25] as const;
 const AUTO_HIDE_MS = 2500;
 
+const rateLabel = (r: number) => (r === 1 ? "1x" : `${r}x`);
+
 interface Props {
-    instrument: StudioInstrument;
-    onChangeInstrument: (id: StudioInstrument) => void;
-    showLabels: boolean;
-    onToggleLabels: () => void;
+    panelOpen: boolean;
+    onTogglePanel: () => void;
     palette: PaletteId;
-    onCyclePalette: () => void;
-    view: CameraView;
-    onCycleView: () => void;
     midi: MidiSnapshot;
     song: Song | null;
     playing: boolean;
@@ -31,22 +26,20 @@ interface Props {
     onCloseSong: () => void;
 }
 
-const Sep = () => <span className="console-sep" aria-hidden="true" />;
-
 function Ctl({
     children,
     onClick,
     active,
     title,
     className = "",
-    activeColor,
+    style,
 }: {
     children: ReactNode;
     onClick: () => void;
     active?: boolean;
     title?: string;
     className?: string;
-    activeColor?: string;
+    style?: CSSProperties;
 }) {
     return (
         <button
@@ -54,7 +47,7 @@ function Ctl({
             title={title}
             aria-pressed={active}
             className={`console-btn ${active ? "is-active" : ""} ${className}`}
-            style={active && activeColor ? { color: activeColor } : undefined}
+            style={style}
             onClick={e => {
                 onClick();
                 e.currentTarget.blur();
@@ -66,14 +59,9 @@ function Ctl({
 }
 
 export function TopBar({
-    instrument,
-    onChangeInstrument,
-    showLabels,
-    onToggleLabels,
+    panelOpen,
+    onTogglePanel,
     palette,
-    onCyclePalette,
-    view,
-    onCycleView,
     midi,
     song,
     playing,
@@ -83,32 +71,36 @@ export function TopBar({
     onOpenFile,
     onCloseSong,
 }: Props) {
-    const [midiOpen, setMidiOpen] = useState(false);
     const [visible, setVisible] = useState(true);
-    const midiWrapRef = useRef<HTMLDivElement>(null);
     const barRef = useRef<HTMLDivElement>(null);
     const fillRef = useRef<HTMLDivElement>(null);
     const timeRef = useRef<HTMLSpanElement>(null);
     const hideTimerRef = useRef<number | null>(null);
-    const midiOpenRef = useRef(false);
-    midiOpenRef.current = midiOpen;
+    const panelOpenRef = useRef(panelOpen);
+    panelOpenRef.current = panelOpen;
     const pal = PALETTES[palette];
 
-    const scheduleHide = useCallback(() => {
-        if (hideTimerRef.current !== null) window.clearTimeout(hideTimerRef.current);
-        hideTimerRef.current = null;
-        if (midiOpenRef.current) return;
-        hideTimerRef.current = window.setTimeout(() => {
-            if (!midiOpenRef.current) setVisible(false);
-        }, AUTO_HIDE_MS);
+    const clearHide = useCallback(() => {
+        if (hideTimerRef.current !== null) {
+            window.clearTimeout(hideTimerRef.current);
+            hideTimerRef.current = null;
+        }
     }, []);
+
+    const scheduleHide = useCallback(() => {
+        clearHide();
+        if (panelOpenRef.current) return;
+        hideTimerRef.current = window.setTimeout(() => {
+            if (!panelOpenRef.current) setVisible(false);
+        }, AUTO_HIDE_MS);
+    }, [clearHide]);
 
     const reveal = useCallback(() => {
         setVisible(true);
         scheduleHide();
     }, [scheduleHide]);
 
-    // Auto-ocultado cinematográfico tras 2.5 s sin actividad
+    // Auto-ocultado tras 2.5 s de inactividad, solo si el panel lateral está cerrado.
     useEffect(() => {
         let lx = -1;
         let ly = -1;
@@ -128,31 +120,19 @@ export function TopBar({
         return () => {
             window.removeEventListener("mousemove", onMove);
             window.removeEventListener("touchstart", onTouch);
-            if (hideTimerRef.current !== null) window.clearTimeout(hideTimerRef.current);
+            clearHide();
         };
-    }, [reveal, scheduleHide]);
+    }, [reveal, scheduleHide, clearHide]);
 
+    // El panel abierto mantiene la barra fija y visible; al cerrarlo se reprograma el ocultado.
     useEffect(() => {
-        if (midiOpen) {
+        if (panelOpen) {
             setVisible(true);
-            if (hideTimerRef.current !== null) window.clearTimeout(hideTimerRef.current);
-            hideTimerRef.current = null;
-        } else scheduleHide();
-    }, [midiOpen, scheduleHide]);
-
-    useEffect(() => {
-        if (!midiOpen) return;
-        const onDown = (e: PointerEvent) => {
-            if (midiWrapRef.current && !midiWrapRef.current.contains(e.target as Node)) setMidiOpen(false);
-        };
-        const onKey = (e: KeyboardEvent) => e.code === "Escape" && setMidiOpen(false);
-        window.addEventListener("pointerdown", onDown);
-        window.addEventListener("keydown", onKey);
-        return () => {
-            window.removeEventListener("pointerdown", onDown);
-            window.removeEventListener("keydown", onKey);
-        };
-    }, [midiOpen]);
+            clearHide();
+        } else {
+            scheduleHide();
+        }
+    }, [panelOpen, scheduleHide, clearHide]);
 
     // Progreso a 60 FPS directamente desde la escena 3D (sin re-renders de React)
     useEffect(() => {
@@ -175,6 +155,12 @@ export function TopBar({
         };
     }, [scene, song]);
 
+    // Actualiza el total mostrado de inmediato al cambiar la velocidad.
+    useEffect(() => {
+        if (!song || !timeRef.current) return;
+        timeRef.current.textContent = `${formatTime(player.time / rate)} / ${formatTime(song.duration / rate)}`;
+    }, [song, rate]);
+
     const seekFromClientX = (x: number) => {
         if (!song || !barRef.current) return;
         const r = barRef.current.getBoundingClientRect();
@@ -187,6 +173,22 @@ export function TopBar({
         fn();
     };
 
+    const learnStyle: CSSProperties | undefined = learnMode
+        ? {
+              color: pal.uiBright,
+              backgroundColor: `${pal.ui}1f`,
+              boxShadow: `inset 0 -2px 0 ${pal.ui}`,
+              textShadow: `0 0 12px ${pal.ui}99`,
+          }
+        : undefined;
+
+    const studioStyle: CSSProperties | undefined = panelOpen
+        ? {
+              color: pal.uiBright,
+              backgroundColor: `${pal.ui}14`,
+          }
+        : undefined;
+
     return (
         <header
             className={`console-bar fixed inset-x-0 top-0 z-30 border-b border-white/[0.07] bg-black/45 backdrop-blur-md ${
@@ -195,151 +197,98 @@ export function TopBar({
         >
             <nav
                 aria-label="Controles del piano"
-                className="flex h-9 items-center gap-0 overflow-x-auto px-2 text-[11.5px] sm:px-4"
+                className="grid h-9 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 px-2 text-[11.5px] sm:px-4"
             >
-                <Ctl onClick={act(onOpenFile)} title="Cargar archivo .mid (o arrástralo a la pantalla)">
-                    Cargar .mid
-                </Ctl>
-                <Sep />
-                <Ctl
-                    onClick={act(() => player.toggleLearnMode())}
-                    active={learnMode}
-                    activeColor="#67e8f9"
-                    title="Modo Aprender: la canción espera a que toques cada nota"
-                >
-                    Aprender
-                </Ctl>
-                <Sep />
-                <div ref={midiWrapRef} className="relative">
-                    <Ctl
-                        onClick={() => {
-                            const next = !midiOpen;
-                            setMidiOpen(next);
-                            if (next) void midiManager.scan();
-                        }}
-                        active={midiOpen}
-                        title="Piano USB (Web MIDI)"
-                    >
-                        <span className="inline-flex items-center gap-1.5">
-                            MIDI
-                            {hasMidi && <span className="h-[5px] w-[5px] bg-emerald-400" aria-label="conectado" />}
-                        </span>
+                <div className="flex min-w-0 items-center gap-0.5">
+                    <Ctl onClick={act(onOpenFile)} title="Cargar archivo .mid (o arrástralo a la pantalla)">
+                        Cargar .mid
                     </Ctl>
-                    {midiOpen && (
-                        <div className="console-drop absolute left-0 top-[calc(100%+5px)] w-64 border border-white/[0.07] bg-black/80 p-2 text-[11px] backdrop-blur-md">
-                            <div className="mb-1.5 flex items-center justify-between text-white/55">
-                                <span>Piano USB (MIDI)</span>
-                                <button
-                                    type="button"
-                                    className="console-btn h-6 px-1.5"
-                                    onClick={() => void midiManager.scan()}
-                                >
-                                    {midi.permission === "scanning" ? "Buscando…" : "Re-escanear"}
-                                </button>
-                            </div>
-                            {!midi.supported || midi.permission === "denied" ? (
-                                <p className="text-white/45">
-                                    {midi.error ?? "Web MIDI no está disponible en este navegador."}
-                                </p>
-                            ) : midi.devices.length === 0 ? (
-                                <p className="text-white/45">
-                                    {midi.permission === "scanning"
-                                        ? "Buscando pianos MIDI conectados…"
-                                        : "Ningún piano USB detectado. Conecta tu teclado y pulsa Re-escanear."}
-                                </p>
-                            ) : (
-                                <div className="flex flex-col">
-                                    {midi.devices.length > 1 && (
-                                        <button
-                                            type="button"
-                                            className={`console-row ${midi.selectedId === "all" ? "is-selected" : ""}`}
-                                            onClick={() => {
-                                                midiManager.selectDevice("all");
-                                                setMidiOpen(false);
-                                            }}
-                                        >
-                                            Todos los pianos ({midi.devices.length})
-                                        </button>
-                                    )}
-                                    {midi.devices.map(d => (
-                                        <button
-                                            key={d.id}
-                                            type="button"
-                                            className={`console-row ${midi.selectedId === d.id ? "is-selected" : ""}`}
-                                            onClick={() => {
-                                                midiManager.selectDevice(d.id);
-                                                setMidiOpen(false);
-                                            }}
-                                        >
-                                            <span className="truncate">{d.name}</span>
-                                        </button>
-                                    ))}
-                                </div>
-                            )}
-                        </div>
+                    {song && (
+                        <>
+                            <span
+                                className="min-w-0 max-w-[76px] truncate pl-1 text-[10.5px] text-white/45 sm:max-w-[150px]"
+                                title={song.title}
+                            >
+                                {song.title}
+                            </span>
+                            <Ctl
+                                onClick={act(onCloseSong)}
+                                title="Cerrar canción"
+                                className="!px-1.5 text-white/35"
+                            >
+                                <CloseIcon width={10} height={10} />
+                            </Ctl>
+                        </>
+                    )}
+                    <span className="mx-1.5 h-4 w-px shrink-0 bg-white/20" aria-hidden="true" />
+                    <Ctl
+                        onClick={act(() => player.toggleLearnMode())}
+                        active={learnMode}
+                        title="Modo Aprender: la canción espera a que toques cada nota"
+                        className="learn-btn"
+                        style={learnStyle}
+                    >
+                        Aprender
+                    </Ctl>
+                    <span className="mx-1 hidden h-3 w-px shrink-0 bg-white/10 sm:inline-block" aria-hidden="true" />
+                    <button
+                        type="button"
+                        onClick={act(onTogglePanel)}
+                        title={hasMidi ? "Piano real conectado" : "Conectar piano USB en Estudio"}
+                        className="console-btn inline-flex items-center gap-1.5 !px-2 text-[10px] uppercase tracking-[0.14em]"
+                    >
+                        <span
+                            className={`h-[5px] w-[5px] rounded-full ${
+                                hasMidi
+                                    ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.85)]"
+                                    : "bg-white/20"
+                            }`}
+                            aria-hidden="true"
+                        />
+                        MIDI
+                    </button>
+                </div>
+
+                <div className="flex items-center justify-center gap-0.5">
+                    {song && (
+                        <>
+                            <Ctl onClick={act(() => player.toggle())} title={playing ? "Pausar" : "Reproducir"}>
+                                {playing ? <PauseIcon width={11} height={11} /> : <PlayIcon width={11} height={11} />}
+                            </Ctl>
+                            <span
+                                ref={timeRef}
+                                className="shrink-0 px-1.5 font-mono text-[10.5px] tabular-nums text-white/50"
+                            >
+                                {formatTime(player.time / rate)} / {formatTime(song.duration / rate)}
+                            </span>
+                            <span className="h-3 w-px bg-white/10" aria-hidden="true" />
+                            <Ctl
+                                onClick={act(() =>
+                                    player.setRate(
+                                        SPEEDS[(SPEEDS.indexOf(rate as (typeof SPEEDS)[number]) + 1) % SPEEDS.length],
+                                    ),
+                                )}
+                                title="Velocidad de reproducción (0.5x–1.25x)"
+                                className="font-mono"
+                            >
+                                {rateLabel(rate)}
+                            </Ctl>
+                        </>
                     )}
                 </div>
-                <Sep />
-                <Ctl
-                    onClick={act(() => onChangeInstrument(instrument === "grand" ? "felt" : "grand"))}
-                    title="Cambiar sonido: Salamander Grand / Felt"
-                >
-                    <span className={instrument === "grand" ? "text-white" : "text-white/35"}>Grand</span>
-                    <span className="px-1 text-white/25">·</span>
-                    <span className={instrument === "felt" ? "text-white" : "text-white/35"}>Felt</span>
-                </Ctl>
-                <Sep />
-                <Ctl onClick={act(onCycleView)} title="Cambiar ángulo de cámara">
-                    {VIEW_LABEL[view]}
-                </Ctl>
-                <Sep />
-                <Ctl
-                    onClick={act(onToggleLabels)}
-                    active={showLabels}
-                    title="Mostrar / ocultar letras 1–M en las teclas"
-                >
-                    <span className={showLabels ? "" : "text-white/35 line-through decoration-white/25"}>Teclas</span>
-                </Ctl>
-                <Sep />
-                <Ctl onClick={act(onCyclePalette)} title={`Paleta: ${pal.name}`}>
-                    <span className="inline-flex items-center gap-1.5">
-                        <span className="h-[7px] w-[7px]" style={{ backgroundColor: pal.ui }} aria-hidden="true" />
-                        Color
-                    </span>
-                </Ctl>
 
-                {song && (
-                    <>
-                        <span className="min-w-4 flex-1" />
-                        <Ctl onClick={act(() => player.toggle())} title={playing ? "Pausar" : "Reproducir"}>
-                            {playing ? <PauseIcon width={11} height={11} /> : <PlayIcon width={11} height={11} />}
-                        </Ctl>
-                        <span className="hidden max-w-[180px] truncate px-2 text-white/55 md:inline">{song.title}</span>
-                        <Sep />
-                        <span
-                            ref={timeRef}
-                            className="shrink-0 px-2 font-mono text-[10.5px] tabular-nums text-white/50"
-                        >
-                            0:00 / {formatTime(song.duration / rate)}
-                        </span>
-                        <Sep />
-                        <Ctl
-                            onClick={act(() =>
-                                player.setRate(
-                                    SPEEDS[(SPEEDS.indexOf(rate as (typeof SPEEDS)[number]) + 1) % SPEEDS.length],
-                                ),
-                            )}
-                            title="Velocidad de reproducción"
-                            className="font-mono"
-                        >
-                            {rate.toFixed(rate % 1 === 0 ? 1 : 2)}x
-                        </Ctl>
-                        <Sep />
-                        <Ctl onClick={act(onCloseSong)} title="Cerrar canción">
-                            <CloseIcon width={11} height={11} />
-                        </Ctl>
-                    </>
-                )}
+                <div className="flex items-center justify-end">
+                    <Ctl
+                        onClick={act(onTogglePanel)}
+                        active={panelOpen}
+                        title={panelOpen ? "Cerrar panel de estudio" : "Abrir panel de estudio"}
+                        className="gap-1.5"
+                        style={studioStyle}
+                    >
+                        <SlidersIcon width={13} height={13} />
+                        <span>Estudio</span>
+                    </Ctl>
+                </div>
             </nav>
 
             {song && (
@@ -350,7 +299,7 @@ export function TopBar({
                     aria-valuemin={0}
                     aria-valuemax={100}
                     tabIndex={-1}
-                    className="absolute inset-x-0 -bottom-[5px] h-[9px] cursor-pointer"
+                    className="absolute inset-x-0 bottom-0 h-2 cursor-pointer"
                     onPointerDown={e => {
                         reveal();
                         seekFromClientX(e.clientX);
@@ -363,10 +312,10 @@ export function TopBar({
                         window.addEventListener("pointerup", onUp);
                     }}
                 >
-                    <div className="absolute inset-x-0 top-[3px] h-[2px] bg-white/[0.06]" />
+                    <div className="absolute inset-x-0 bottom-0 h-[2px] bg-white/[0.07]" />
                     <div
                         ref={fillRef}
-                        className="absolute inset-x-0 top-[3px] h-[2px] origin-left"
+                        className="absolute inset-x-0 bottom-0 h-[2px] origin-left"
                         style={{ transform: "scaleX(0)", backgroundColor: pal.ui }}
                     />
                 </div>

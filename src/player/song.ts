@@ -68,6 +68,37 @@ export function buildSong(id: string, title: string, raw: SongNote[]): Song {
   return { id, title, notes, duration: end + 0.5, minMidi, maxMidi };
 }
 
+/** Ejercicio melódico corto para probar el Modo Aprender sin subir un .mid. */
+export function createQuickPracticeSong(): Song {
+  const melody: Array<[number, number]> = [
+    [60, 0.55],
+    [62, 0.4],
+    [64, 0.4],
+    [65, 0.4],
+    [67, 0.4],
+    [67, 0.4],
+    [69, 0.55],
+    [67, 0.65],
+    [65, 0.4],
+    [64, 0.4],
+    [62, 0.4],
+    [60, 0.85],
+  ];
+  let t = 0;
+  const raw: SongNote[] = melody.map(([midi, duration]) => {
+    const n: SongNote = {
+      midi,
+      time: t,
+      duration: duration * 0.92,
+      velocity: 0.78,
+      hand: 0,
+    };
+    t += duration;
+    return n;
+  });
+  return buildSong('quick-practice', 'Práctica rápida', raw);
+}
+
 export async function parseMidiFile(file: File): Promise<Song> {
   const buf = await file.arrayBuffer();
   const midi = new Midi(buf);
