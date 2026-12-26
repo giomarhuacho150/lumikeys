@@ -1,5 +1,5 @@
 import { Midi } from "@tonejs/midi";
-import { MAX_MIDI_HI, MAX_MIDI_LO } from "../lib/keymap";
+import { MIDI_MAX, MIDI_MIN } from "../lib/notes";
 
 export interface SongNote {
     midi: number;
@@ -9,6 +9,12 @@ export interface SongNote {
     hand: 0 | 1; // 0 = derecha / pista principal, 1 = izquierda / acompañamiento
 }
 
+export interface OriginalAudioTrack {
+    buffer: AudioBuffer;
+    /** Desplazamiento (s) aplicado por LEAD_IN: songTime = audioTime + timeOffset. */
+    timeOffset: number;
+}
+
 export interface Song {
     id: string;
     title: string;
@@ -16,31 +22,34 @@ export interface Song {
     duration: number;
     minMidi: number;
     maxMidi: number;
+    /** Pista de audio original decodificada en memoria (solo canciones extraídas de audio/vídeo). */
+    originalAudio?: OriginalAudioTrack;
 }
 
 /** Silencio inicial para que las notas tengan tiempo de caer hacia el teclado. */
-export const LEAD_IN = 2;
+export const LEAD_IN = 2.0;
 
-/** Pliega notas fuera del rango 61 teclas (C2–C7) por octavas conservando la clase tonal exacta. */
-function foldTo61Keys(midi: number): number {
-    let m = midi;
-    while (m < MAX_MIDI_LO) m += 12;
-    while (m > MAX_MIDI_HI) m -= 12;
-    return m;
-}
-
-export function buildSong(id: string, title: string, raw: SongNote[]): Song {
-    const folded = raw
-        .filter(n => n.midi >= 21 && n.midi <= 108)
-        .map(n => ({ ...n, midi: foldTo61Keys(n.midi) }))
+/**
+ * Construye una Song normalizada conservando el rango completo de 88 teclas (A0..C8, MIDI 21..108)
+ * sin recortar ni plegar ninguna nota.
+ */
+export function buildSong(
+    id: string,
+    title: string,
+    raw: SongNote[],
+    originalAudioBuffer?: AudioBuffer,
+): Song {
+    const filtered = raw
+        .filter(n => n.midi >= MIDI_MIN && n.midi <= MIDI_MAX)
+        .map(n => ({ ...n }))
         .sort((a, b) => a.time - b.time || a.midi - b.midi);
 
-    // Evitar duplicados exactos en el mismo instante tras plegar octavas
+    // Evitar duplicados exactos en el mismo instante
     const notes: SongNote[] = [];
-    for (const n of folded) {
+    for (const n of filtered) {
         let dup: SongNote | undefined;
         for (let i = notes.length - 1; i >= 0; i--) {
-            if (n.time - notes[i].time >= 0.018) break;
+            if (n.time - notes[i].time >= 0.015) break;
             if (notes[i].midi === n.midi) {
                 dup = notes[i];
                 break;
@@ -65,11 +74,30 @@ export function buildSong(id: string, title: string, raw: SongNote[]): Song {
         minMidi = Math.min(minMidi, n.midi);
         maxMidi = Math.max(maxMidi, n.midi);
     }
-    return { id, title, notes, duration: end + 0.5, minMidi, maxMidi };
+    const baseDuration = end + 0.8;
+    const duration = originalAudioBuffer
+        ? Math.max(baseDuration, originalAudioBuffer.duration + shift + 0.35)
+        : baseDuration;
+
+    return {
+        id,
+        title,
+        notes,
+        duration,
+        minMidi,
+        maxMidi,
+        ...(originalAudioBuffer
+            ? { originalAudio: { buffer: originalAudioBuffer, timeOffset: shift } }
+            : {}),
+    };
 }
 
-export async function parseMidiFile(file: File): Promise<Song> {
-    const buf = await file.arrayBuffer();
+export function parseMidiArrayBuffer(
+    buf: ArrayBuffer,
+    id: string,
+    fallbackTitle: string,
+    preferFallbackTitle = false,
+): Song {
     const midi = new Midi(buf);
     // Pistas con notas, ignorando percusión (canal 10 -> índice 9)
     const tracks = midi.tracks.filter(t => t.notes.length > 0 && t.channel !== 9);
@@ -97,6 +125,14 @@ export async function parseMidiFile(file: File): Promise<Song> {
             hand: (n.midi >= 60 ? 0 : 1) as 0 | 1,
         }));
     }
-    const title = (midi.name || file.name.replace(/\.(mid|midi)$/i, "")).trim() || "Canción MIDI";
-    return buildSong(`file:${file.name}:${file.size}`, title, raw);
+    const cleanFallback = fallbackTitle.trim();
+    const midiName = (midi.name || "").trim();
+    const title = (preferFallbackTitle ? cleanFallback || midiName : midiName || cleanFallback) || "Canción MIDI";
+    return buildSong(id, title, raw);
+}
+
+export async function parseMidiFile(file: File): Promise<Song> {
+    const buf = await file.arrayBuffer();
+    const fallback = file.name.replace(/\.(mid|midi)$/i, "");
+    return parseMidiArrayBuffer(buf, `file:${file.name}:${file.size}`, fallback, false);
 }
