@@ -4,8 +4,13 @@ import { toneNote } from '../lib/notes';
 export type InstrumentId = 'grand' | 'felt' | 'epiano';
 export type LoadState = 'loading' | 'ready' | 'error';
 
-/** Latencia de planificación: baja para tocar en vivo. */
-export const LOOK_AHEAD = 0.05;
+/** Latencia de planificación: equilibrada para evitar underruns en Firefox/Linux y mantener tacto ágil. */
+export const LOOK_AHEAD = 0.06;
+
+/** Límite estricto de voces simultáneas en vivo para evitar explosión de polifonía con Sustain ON. */
+const MAX_LIVE_VOICES = 24;
+/** Límite estricto de voces para sintetizadores polifónicos (FM / respaldo). */
+const MAX_SYNTH_POLYPHONY = 24;
 
 const SALAMANDER_BASE = 'https://tonejs.github.io/audio/salamander/';
 
@@ -31,9 +36,9 @@ type Listener = () => void;
 
 /**
  * Motor de audio de LumiKeys.
- * - Tone.Sampler (Salamander Grand Piano) compartido entre "Grand" y "Felt".
- * - Sintetizador polifónico de respaldo instantáneo mientras cargan las muestras.
- * - Pedal de sustain con notas retenidas.
+ * - Cadena limpia con margen dinámico (headroom) + Compresor suave + Volumen maestro + Tone.Limiter(-1.5) al final.
+ * - Cero asignaciones de nodos de audio por pulsación.
+ * - Polifonía acotada (24 voces) con voice-stealing suave de notas sostenidas más antiguas.
  */
 class AudioEngine {
   private initialized = false;
@@ -51,13 +56,13 @@ class AudioEngine {
   private grandVerb!: Tone.Reverb;
   private feltVerb!: Tone.Reverb;
   private epVerb!: Tone.Reverb;
-  private reverbAmount = 0.42;
+  private reverbAmount = 0.36;
 
   instrument: InstrumentId = 'grand';
   loadState: LoadState = 'loading';
   private listeners = new Set<Listener>();
 
-  // estado de notas en vivo
+  // Estado de notas en vivo (Map preserva orden de inserción para voice-stealing determinista)
   private live = new Map<number, { voice: Voice; note: string }>();
   private held = new Set<number>();
   private sustained = new Set<number>();
@@ -65,57 +70,68 @@ class AudioEngine {
   private pedalDown = false;
   sustain = true;
 
-  /** Crea el grafo de audio (puede hacerse antes del gesto del usuario). */
+  /** Crea el grafo de audio una sola vez (cero nodos creados al tocar). */
   init() {
     if (this.initialized) return;
     this.initialized = true;
     Tone.setContext(new Tone.Context({ latencyHint: 'interactive', lookAhead: LOOK_AHEAD }));
 
-    this.master = new Tone.Volume(0).toDestination();
-    const limiter = new Tone.Limiter(-1).connect(this.master);
-    const comp = new Tone.Compressor({ threshold: -14, ratio: 2.2, attack: 0.015, release: 0.22 }).connect(limiter);
+    // Limitador maestro SIEMPRE al final de la cadena para garantizar 0 dBFS clipping incluso con acordes apilados
+    const masterLimiter = new Tone.Limiter(-1.5).toDestination();
+    this.master = new Tone.Volume(-1.5).connect(masterLimiter);
+    const comp = new Tone.Compressor({
+      threshold: -18,
+      ratio: 3.0,
+      knee: 12,
+      attack: 0.012,
+      release: 0.24,
+    }).connect(this.master);
+    // Margen de seguridad previo al compresor para absorber acordes densos y glissandos con Sustain
+    const headroom = new Tone.Gain(0.62).connect(comp);
 
-    // --- Bus Grand Piano: presencia brillante, cuerpo grave y reverb cálida de sala de concierto
-    this.grandVerb = new Tone.Reverb({ decay: 2.5, preDelay: 0.015, wet: 0.19 }).connect(comp);
+    // --- Bus Grand Piano: equilibrado, cálido y sin picos agresivos
+    this.grandVerb = new Tone.Reverb({ decay: 2.1, preDelay: 0.015, wet: 0.17 }).connect(headroom);
     const grandEq = new Tone.EQ3({
-      low: 1.5,
-      mid: 0.4,
-      high: 2.4,
-      lowFrequency: 220,
-      highFrequency: 2800,
+      low: 0.8,
+      mid: 0.0,
+      high: 1.5,
+      lowFrequency: 210,
+      highFrequency: 3000,
     }).connect(this.grandVerb);
-    this.grandBus = new Tone.Gain(1.5).connect(grandEq);
+    this.grandBus = new Tone.Gain(0.95).connect(grandEq);
 
-    // --- Bus Felt Lo-Fi: paso bajo cálido + leve "wow" + reverb suave
-    this.feltVerb = new Tone.Reverb({ decay: 3.6, preDelay: 0.02, wet: 0.34 }).connect(comp);
+    // --- Bus Felt Lo-Fi: paso bajo suave + leve modulación + reverb acogedora
+    this.feltVerb = new Tone.Reverb({ decay: 2.9, preDelay: 0.02, wet: 0.28 }).connect(headroom);
     const feltFilter = new Tone.Filter({ type: 'lowpass', frequency: 1350, rolloff: -24, Q: 0.4 }).connect(this.feltVerb);
-    const feltWow = new Tone.Vibrato({ frequency: 0.6, depth: 0.04, wet: 1 }).connect(feltFilter);
-    this.feltBus = new Tone.Gain(1.25).connect(feltWow);
+    const feltWow = new Tone.Vibrato({ frequency: 0.55, depth: 0.035, wet: 1 }).connect(feltFilter);
+    this.feltBus = new Tone.Gain(0.9).connect(feltWow);
 
-    // --- Bus Electric Piano: tremolo + chorus + reverb
-    this.epVerb = new Tone.Reverb({ decay: 2.2, wet: 0.2 }).connect(comp);
-    const epChorus = new Tone.Chorus({ frequency: 0.8, delayTime: 3.5, depth: 0.35, wet: 0.35 }).connect(this.epVerb).start();
-    const epTrem = new Tone.Tremolo({ frequency: 4.2, depth: 0.28, spread: 120 }).connect(epChorus).start();
-    this.epBus = new Tone.Gain(0.9).connect(epTrem);
+    // --- Bus Electric Piano: ligero chorus + tremolo + filtro suave anti-aliasing en agudos
+    this.epVerb = new Tone.Reverb({ decay: 1.9, wet: 0.18 }).connect(headroom);
+    const epChorus = new Tone.Chorus({ frequency: 0.75, delayTime: 3.2, depth: 0.28, wet: 0.28 }).connect(this.epVerb).start();
+    const epTrem = new Tone.Tremolo({ frequency: 3.8, depth: 0.22, spread: 90 }).connect(epChorus).start();
+    const epLowpass = new Tone.Filter({ type: 'lowpass', frequency: 4800, rolloff: -12, Q: 0.3 }).connect(epTrem);
+    this.epBus = new Tone.Gain(0.75).connect(epLowpass);
 
+    // PolySynth FM controlado: polifonía limitada y colas de release limpias para evitar saturación/zumbidos
     this.epiano = new Tone.PolySynth(Tone.FMSynth, {
       harmonicity: 1,
-      modulationIndex: 2.6,
+      modulationIndex: 2.1,
       oscillator: { type: 'sine' },
       modulation: { type: 'sine' },
-      envelope: { attack: 0.002, decay: 1.9, sustain: 0.18, release: 0.9 },
-      modulationEnvelope: { attack: 0.002, decay: 0.55, sustain: 0.12, release: 0.5 },
-      volume: -9,
+      envelope: { attack: 0.005, decay: 1.55, sustain: 0.14, release: 0.55 },
+      modulationEnvelope: { attack: 0.004, decay: 0.45, sustain: 0.08, release: 0.32 },
+      volume: -11,
     }).connect(this.epBus);
-    this.epiano.maxPolyphony = 40;
+    this.epiano.maxPolyphony = MAX_SYNTH_POLYPHONY;
 
-    // --- Respaldo instantáneo (suena desde el primer milisegundo con decaimiento natural)
+    // --- Respaldo instantáneo ligero mientras cargan las muestras de Salamander
     this.fallback = new Tone.PolySynth(Tone.Synth, {
-      oscillator: { type: 'triangle8' },
-      envelope: { attack: 0.004, decay: 1.9, sustain: 0, release: 1.6 },
-      volume: -7,
+      oscillator: { type: 'triangle' },
+      envelope: { attack: 0.006, decay: 1.5, sustain: 0, release: 0.85 },
+      volume: -11,
     }).connect(this.grandBus);
-    this.fallback.maxPolyphony = 48;
+    this.fallback.maxPolyphony = MAX_SYNTH_POLYPHONY;
 
     this.applyReverb();
     this.loadSamples();
@@ -124,9 +140,9 @@ class AudioEngine {
   private applyReverb() {
     if (!this.initialized) return;
     const a = Math.max(0, Math.min(1, this.reverbAmount));
-    this.grandVerb.wet.rampTo(a * 0.5, 0.08);
-    this.feltVerb.wet.rampTo(a * 0.72, 0.08);
-    this.epVerb.wet.rampTo(a * 0.5, 0.08);
+    this.grandVerb.wet.rampTo(a * 0.46, 0.08);
+    this.feltVerb.wet.rampTo(a * 0.68, 0.08);
+    this.epVerb.wet.rampTo(a * 0.45, 0.08);
   }
 
   /** Controla la mezcla de reverb (0..1) manteniendo el carácter de cada instrumento. */
@@ -139,9 +155,9 @@ class AudioEngine {
   /** Ajusta el tamaño de sala (decay del convolver) del instrumento activo. */
   setReverbDecay(decaySec: number) {
     this.init();
-    const d = Math.max(0.6, Math.min(8, decaySec));
+    const d = Math.max(0.6, Math.min(5.0, decaySec));
     const verb = this.instrument === 'felt' ? this.feltVerb : this.instrument === 'epiano' ? this.epVerb : this.grandVerb;
-    if (Math.abs(Number(verb.decay) - d) > 0.05) verb.decay = d;
+    if (Math.abs(Number(verb.decay) - d) > 0.1) verb.decay = d;
   }
 
   private loadSamples() {
@@ -152,8 +168,8 @@ class AudioEngine {
       onload: () => {
         const map: Record<string, Tone.ToneAudioBuffer> = {};
         Object.keys(urls).forEach((k) => (map[k] = buffers.get(k)));
-        this.grand = new Tone.Sampler({ urls: map, release: 2.6, attack: 0, volume: 3 }).connect(this.grandBus);
-        this.felt = new Tone.Sampler({ urls: map, release: 3.2, attack: 0.012, volume: -1 }).connect(this.feltBus);
+        this.grand = new Tone.Sampler({ urls: map, release: 1.9, attack: 0.002, volume: -2 }).connect(this.grandBus);
+        this.felt = new Tone.Sampler({ urls: map, release: 2.3, attack: 0.014, volume: -4 }).connect(this.feltBus);
         this.setLoadState('ready');
       },
       onerror: (e) => {
@@ -199,13 +215,18 @@ class AudioEngine {
   }
 
   setInstrument(id: InstrumentId) {
+    if (this.instrument === id) return;
+    // Libera colas activas del instrumento anterior al cambiar para evitar voces huérfanas
+    if (this.initialized) this.releaseAll();
     this.instrument = id;
     this.emit();
   }
 
   setVolume(v01: number) {
     this.init();
-    this.master.volume.rampTo(v01 <= 0 ? -Infinity : Tone.gainToDb(v01) + 2, 0.04);
+    const clamped = Math.max(0, Math.min(1, v01));
+    // Sin boost positivo (+2 dB eliminado): 100% equivale a -1.5 dB con headroom limpio antes del Limiter
+    this.master.volume.rampTo(clamped <= 0 ? -Infinity : Tone.gainToDb(clamped) - 1.5, 0.04);
   }
 
   /** Voz activa para el instrumento seleccionado (o el respaldo si aún carga). */
@@ -235,15 +256,44 @@ class AudioEngine {
 
   private scheduleWarmRelease(midi: number) {
     this.clearDecayTimer(midi);
-    // Decaimiento cálido y realista de piano de cola cuando sustain está activo por defecto
+    // Decaimiento cálido y controlado cuando sustain está activo (más corto en Electric para evitar sobrecarga FM)
+    const decayMs = this.instrument === 'epiano' ? 1250 : 1650;
     const id = window.setTimeout(() => {
       this.decayTimers.delete(midi);
       if (this.pedalDown || this.held.has(midi)) return;
       if (this.sustained.delete(midi)) {
         this.release(midi);
       }
-    }, 1850);
+    }, decayMs);
     this.decayTimers.set(midi, id);
+  }
+
+  /**
+   * Voice stealing limpio: prioriza liberar la nota sostenida más antigua (no pulsada físicamente)
+   * antes de tocar notas actualmente mantenidas, evitando saturación y cortes bruscos.
+   */
+  private enforceVoiceCap(incomingMidi: number) {
+    while (this.live.size >= MAX_LIVE_VOICES) {
+      let victim: number | undefined;
+      for (const midi of this.live.keys()) {
+        if (midi === incomingMidi) continue;
+        if (!this.held.has(midi)) {
+          victim = midi;
+          break;
+        }
+      }
+      if (victim === undefined) {
+        for (const midi of this.live.keys()) {
+          if (midi !== incomingMidi) {
+            victim = midi;
+            break;
+          }
+        }
+      }
+      if (victim === undefined) break;
+      this.sustained.delete(victim);
+      this.release(victim);
+    }
   }
 
   // ---------- Notas en vivo (teclado, ratón, MIDI) ----------
@@ -251,12 +301,23 @@ class AudioEngine {
     this.init();
     if (Tone.getContext().state !== 'running') void this.unlock();
     this.clearDecayTimer(midi);
+
     const now = Tone.immediate();
     const prev = this.live.get(midi);
-    if (prev) prev.voice.triggerRelease(prev.note, now);
+    if (prev) {
+      prev.voice.triggerRelease(prev.note, now);
+      this.live.delete(midi);
+    } else {
+      this.enforceVoiceCap(midi);
+    }
+
     const voice = this.currentVoice();
     const note = toneNote(midi);
-    voice.triggerAttack(note, now, velocity);
+    // Atenuación suave cuando hay muchas voces activas para evitar bombeo del limitador
+    const polyScale = this.live.size > 8 ? Math.max(0.68, 1 - (this.live.size - 8) * 0.02) : 1;
+    const safeVel = Math.max(0.08, Math.min(0.95, velocity * polyScale));
+
+    voice.triggerAttack(note, now, safeVel);
     this.live.set(midi, { voice, note });
     this.held.add(midi);
     this.sustained.delete(midi);
@@ -292,7 +353,7 @@ class AudioEngine {
     this.sustained.clear();
   }
 
-  /** Pedal opcional (Space): mantiene sustain ilimitado mientras se pulsa y limpia colas al soltar. */
+  /** Pedal opcional (Space): mantiene sustain mientras se pulsa y limpia colas al soltar. */
   pressPedal() {
     this.pedalDown = true;
     this.clearAllDecayTimers();
@@ -332,12 +393,15 @@ class AudioEngine {
   playScheduled(midi: number, duration: number, time: number, velocity: number) {
     this.init();
     const voice = this.currentVoice();
-    voice.triggerAttackRelease(toneNote(midi), Math.max(0.05, duration), time, velocity);
+    // En Electric limitamos la duración sostenida programada para que pasajes rápidos nunca saturen FM
+    const maxDur = this.instrument === 'epiano' ? 2.4 : 4.5;
+    const dur = Math.max(0.05, Math.min(maxDur, duration));
+    const safeVel = Math.max(0.1, Math.min(0.92, velocity * 0.88));
+    voice.triggerAttackRelease(toneNote(midi), dur, time, safeVel);
   }
 
   stopScheduled() {
     if (!this.initialized) return;
-    // corta colas del reproductor sin afectar a lo que el usuario mantiene pulsado
     this.clearAllDecayTimers();
     const now = Tone.immediate();
     [this.grand, this.felt].forEach((s) => s?.releaseAll(now));

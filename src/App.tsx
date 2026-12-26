@@ -1,33 +1,49 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
 import { audio, type InstrumentId } from "./audio/engine";
-import { StudioPanel } from "./components/StudioPanel";
-import { TopBar } from "./components/TopBar";
+import { SongModal } from "./components/SongModal";
+import { StudioPanel, type SettingsTab } from "./components/StudioPanel";
+import { TopBar, type DockMode } from "./components/TopBar";
 import { notes } from "./input/noteBus";
 import { useComputerKeyboard } from "./input/useComputerKeyboard";
 import { midiManager } from "./input/webmidi";
 import {
     KEY_LABEL_ORDER,
-    MAX_MIDI_HI,
-    MAX_MIDI_LO,
     detectLayoutLabels,
     fallbackLabels,
     labelsForMax,
     type KeyLabelMode,
 } from "./lib/keymap";
 import { computeLayout, noteName } from "./lib/notes";
+import { DEMO_SPECS, getDemoSong } from "./player/demos";
 import { player } from "./player/player";
 import { parseMidiFile, type Song } from "./player/song";
+import { parseVirtualPiano } from "./player/virtualPiano";
 import { INSTRUMENT_DECAY } from "./studio/genres";
 import { Piano3DScene } from "./visual/Piano3DScene";
-import { VIEW_ORDER, type CameraView } from "./visual/themes";
+import {
+    ATMOSPHERE_ACCENT,
+    ATMOSPHERE_ORDER,
+    KEYBOARD_RANGES,
+    KEYBOARD_RANGE_BOUNDS,
+    VIEW_ORDER,
+    type AtmosphereId,
+    type CameraView,
+    type KeyboardRange,
+} from "./visual/themes";
 
-function usePersisted<T extends string | boolean>(key: string, initial: T, valid: (v: unknown) => v is T) {
+function usePersisted<T extends string | number | boolean>(
+    key: string,
+    initial: T,
+    valid: (v: unknown) => v is T,
+    migrate?: (v: unknown) => unknown,
+) {
     const [v, setV] = useState<T>(() => {
         try {
             const raw = localStorage.getItem(`lumikeys:${key}`);
             if (raw !== null) {
                 const parsed: unknown = JSON.parse(raw);
-                if (valid(parsed)) return parsed;
+                const candidate = migrate ? migrate(parsed) : parsed;
+                if (valid(candidate)) return candidate;
             }
         } catch {
             /* ignore */
@@ -46,15 +62,29 @@ function usePersisted<T extends string | boolean>(key: string, initial: T, valid
 
 const isView = (v: unknown): v is CameraView => (VIEW_ORDER as readonly unknown[]).includes(v);
 const isLabelMode = (v: unknown): v is KeyLabelMode => (KEY_LABEL_ORDER as readonly unknown[]).includes(v);
+const isAtmosphere = (v: unknown): v is AtmosphereId => (ATMOSPHERE_ORDER as readonly unknown[]).includes(v);
+const isRange = (v: unknown): v is KeyboardRange => (KEYBOARD_RANGES as readonly unknown[]).includes(v);
+const migrateView = (v: unknown) => (v === "low" ? "cinematic" : v);
 
 const noopOctave = () => {};
 
+const isEditableElement = (el: EventTarget | null) => {
+    if (!(el instanceof HTMLElement)) return false;
+    return el.isContentEditable || el.tagName === "TEXTAREA" || el.tagName === "INPUT" || el.tagName === "SELECT";
+};
+
 export default function App() {
+    const [songsOpen, setSongsOpen] = useState(false);
     const [panelOpen, setPanelOpen] = useState(false);
+    const [settingsTab, setSettingsTab] = useState<SettingsTab>("instrument");
+    const [zen, setZen] = useState(false);
+    const [dimmed, setDimmed] = useState(false);
     const [instrument, setInstrumentState] = useState<InstrumentId>("grand");
     const [volume, setVolume] = useState(0.92);
+    const [atmosphere, setAtmosphere] = usePersisted<AtmosphereId>("atmosphere", "nocturno", isAtmosphere);
+    const [keyboardRange, setKeyboardRange] = usePersisted<KeyboardRange>("keyRange", 61, isRange);
     const [labelMode, setLabelMode] = usePersisted<KeyLabelMode>("labelMode", "pc", isLabelMode);
-    const [view, setView] = usePersisted<CameraView>("view3d", "studio", isView);
+    const [view, setView] = usePersisted<CameraView>("view3d", "studio", isView, migrateView);
     const [pcLabels, setPcLabels] = useState<Record<string, string>>(() => fallbackLabels());
     const [dragging, setDragging] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -62,19 +92,26 @@ export default function App() {
 
     const hostRef = useRef<HTMLDivElement>(null);
     const fileRef = useRef<HTMLInputElement>(null);
-    const initRef = useRef({ view, labelMode });
+    const dimTimerRef = useRef<number | null>(null);
+    const initRef = useRef({ view, labelMode, atmosphere });
 
     const midi = useSyncExternalStore(midiManager.subscribe, midiManager.getSnapshot);
     const [, bump] = useReducer((x: number) => x + 1, 0);
     useEffect(() => player.subscribe(() => bump()), []);
     useEffect(() => audio.subscribe(() => bump()), []);
 
-    // Mapeo MAX de 61 teclas (1–0, Q–P, A–L, Z–M + Shift para negras) y Space = pedal
+    // Preserve 61-key QWERTY MAX mapping (KeyboardEvent.code) + Space sustain pedal
     useComputerKeyboard("max", 3, noopOctave);
 
     useEffect(() => audio.setInstrument(instrument), [instrument]);
     useEffect(() => audio.setVolume(volume), [volume]);
 
+    // Sync CSS accent variable cleanly with active Atmosphere
+    useEffect(() => {
+        document.documentElement.style.setProperty("--lumi-accent", ATMOSPHERE_ACCENT[atmosphere]);
+    }, [atmosphere]);
+
+    // Keyboard layout + MIDI auto-scan + AudioContext unlock
     useEffect(() => {
         detectLayoutLabels().then(l => l && setPcLabels(l));
         if (midiManager.getSnapshot().supported) void midiManager.scan();
@@ -90,21 +127,88 @@ export default function App() {
         };
     }, []);
 
-    const layout = useMemo(() => computeLayout(MAX_MIDI_LO, MAX_MIDI_HI), []);
+    // Tab key toggles full Zen mode cleanly (unless typing in Spotlight modal input)
+    useEffect(() => {
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (songsOpen || isEditableElement(e.target)) return;
+            if (e.code === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                e.preventDefault();
+                setZen(prev => {
+                    const next = !prev;
+                    if (next) setPanelOpen(false);
+                    return next;
+                });
+            }
+        };
+        window.addEventListener("keydown", onKeyDown);
+        return () => window.removeEventListener("keydown", onKeyDown);
+    }, [songsOpen]);
+
+    // Smooth auto-dim after 3s of continuous playing (stays awake when Wait Mode is paused waiting for user)
+    const isWaitingForNote = player.learnMode && player.waitingFor.size > 0;
+    useEffect(() => {
+        const isActivelyFlowing = () =>
+            (player.playing && !(player.learnMode && player.waitingFor.size > 0)) || notes.active.size > 0;
+
+        const scheduleDim = () => {
+            if (dimTimerRef.current !== null) window.clearTimeout(dimTimerRef.current);
+            setDimmed(false);
+            dimTimerRef.current = window.setTimeout(() => {
+                if (isActivelyFlowing()) setDimmed(true);
+            }, 3000);
+        };
+
+        const unsubNote = notes.on((_midi, on) => {
+            if (on) {
+                if (dimTimerRef.current !== null) window.clearTimeout(dimTimerRef.current);
+                dimTimerRef.current = window.setTimeout(() => {
+                    if (isActivelyFlowing()) setDimmed(true);
+                }, 3000);
+            } else if (!isActivelyFlowing()) {
+                if (dimTimerRef.current !== null) window.clearTimeout(dimTimerRef.current);
+                setDimmed(false);
+            }
+        });
+
+        const onPointerMove = (e: PointerEvent) => {
+            if (e.clientY < 130) {
+                scheduleDim();
+            }
+        };
+
+        if (isActivelyFlowing()) {
+            scheduleDim();
+        } else {
+            if (dimTimerRef.current !== null) window.clearTimeout(dimTimerRef.current);
+            setDimmed(false);
+        }
+
+        window.addEventListener("pointermove", onPointerMove, { passive: true });
+        return () => {
+            unsubNote();
+            window.removeEventListener("pointermove", onPointerMove);
+            if (dimTimerRef.current !== null) window.clearTimeout(dimTimerRef.current);
+        };
+    }, [player.playing, isWaitingForNote]);
+
+    const rangeBounds = KEYBOARD_RANGE_BOUNDS[keyboardRange];
+    const layout = useMemo(() => computeLayout(rangeBounds.lo, rangeBounds.hi), [rangeBounds.lo, rangeBounds.hi]);
     const pcLabelMap = useMemo(() => labelsForMax(pcLabels), [pcLabels]);
     const keyLabels = useMemo(() => {
         if (labelMode === "off") return new Map<number, string>();
         if (labelMode === "pc") return pcLabelMap;
         const style = labelMode === "solfege" ? "solfege" : "letters";
         const out = new Map<number, string>();
-        for (let m = MAX_MIDI_LO; m <= MAX_MIDI_HI; m++) out.set(m, noteName(m, style, false));
+        for (let m = layout.lo; m <= layout.hi; m++) out.set(m, noteName(m, style, false));
         return out;
-    }, [labelMode, pcLabelMap]);
+    }, [labelMode, pcLabelMap, layout.lo, layout.hi]);
 
-    // Escena WebGL desacoplada de React (un único contexto, dispose completo al desmontar)
+    // Single persistent WebGL scene
+    const initialLayoutRef = useRef(layout);
     useEffect(() => {
-        const s = new Piano3DScene(hostRef.current!, layout, {
+        const s = new Piano3DScene(hostRef.current!, initialLayoutRef.current, {
             view: initRef.current.view,
+            atmosphere: initRef.current.atmosphere,
             showLabels: initRef.current.labelMode !== "off",
         });
         setScene(s);
@@ -113,8 +217,10 @@ export default function App() {
             s.dispose();
             setScene(null);
         };
-    }, [layout]);
+    }, []);
 
+    useEffect(() => scene?.setLayout(layout), [scene, layout]);
+    useEffect(() => scene?.setAtmosphere(atmosphere), [scene, atmosphere]);
     useEffect(() => scene?.setView(view), [scene, view]);
     useEffect(() => {
         if (!scene) return;
@@ -123,27 +229,83 @@ export default function App() {
         scene.setLearnLabelInfo(labelMode, pcLabelMap);
     }, [scene, keyLabels, labelMode, pcLabelMap]);
 
+    const showError = useCallback((msg: string) => {
+        setError(msg);
+        window.setTimeout(() => setError(null), 4000);
+    }, []);
+
     const loadSong = useCallback((s: Song | null) => {
         notes.releaseAll();
         player.load(s);
     }, []);
+
+    const handleSelectDemo = useCallback(
+        async (demoId: string, withWait: boolean) => {
+            const s = getDemoSong(demoId);
+            loadSong(s);
+            player.setLearnMode(withWait);
+            setError(null);
+            await audio.unlock();
+            await player.play();
+        },
+        [loadSong],
+    );
+
+    const handleModeChange = useCallback(
+        (mode: DockMode) => {
+            if (mode === "play") {
+                player.setLearnMode(false);
+                loadSong(null);
+                return;
+            }
+            // Entering Aprender mode: enable Espera (Wait Mode) and ensure a piece is ready
+            player.setLearnMode(true);
+            if (!player.song) {
+                const defaultDemo = getDemoSong(DEMO_SPECS[0].id);
+                loadSong(defaultDemo);
+                player.setLearnMode(true);
+                void audio.unlock().then(() => player.play());
+            } else if (!player.playing) {
+                void audio.unlock().then(() => player.play());
+            }
+        },
+        [loadSong],
+    );
 
     const handleFile = useCallback(
         async (file: File | undefined | null) => {
             if (!file) return;
             try {
                 const s = await parseMidiFile(file);
+                const keepWait = player.learnMode;
                 loadSong(s);
+                player.setLearnMode(keepWait);
                 setError(null);
                 await audio.unlock();
                 await player.play();
             } catch (e) {
                 console.error(e);
-                setError("No se pudo leer el archivo .mid. Verifica que sea un archivo MIDI válido.");
-                window.setTimeout(() => setError(null), 4000);
+                showError("Archivo .mid no válido.");
             }
         },
-        [loadSong],
+        [loadSong, showError],
+    );
+
+    const handleVirtualPiano = useCallback(
+        async (notation: string, withWait: boolean) => {
+            try {
+                const s = parseVirtualPiano(notation);
+                loadSong(s);
+                player.setLearnMode(withWait);
+                setError(null);
+                await audio.unlock();
+                await player.play();
+            } catch (e) {
+                console.error(e);
+                showError("No se detectaron notas válidas de VirtualPiano.");
+            }
+        },
+        [loadSong, showError],
     );
 
     const changeInstrument = useCallback((id: InstrumentId) => {
@@ -155,7 +317,16 @@ export default function App() {
         audio.setSustain(!audio.sustain);
     }, []);
 
-    // Drag & Drop de .mid en toda la pantalla
+    const handleMidiClick = useCallback(() => {
+        if (midi.devices.length === 0) {
+            void midiManager.scan();
+        } else {
+            setSettingsTab("instrument");
+            setPanelOpen(v => !v);
+        }
+    }, [midi.devices.length]);
+
+    // Full-screen Drag & Drop for .mid files
     useEffect(() => {
         let depth = 0;
         const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes("Files");
@@ -180,6 +351,7 @@ export default function App() {
             e.preventDefault();
             depth = 0;
             setDragging(false);
+            setSongsOpen(false);
             const files = Array.from(e.dataTransfer?.files ?? []);
             void handleFile(files.find(x => /\.(mid|midi)$/i.test(x.name)) ?? files[0]);
         };
@@ -196,55 +368,95 @@ export default function App() {
     }, [handleFile]);
 
     const sustain = audio.sustain;
+    const accent = ATMOSPHERE_ACCENT[atmosphere];
 
     return (
-        <div className="relative h-dvh w-screen overflow-hidden bg-black text-white">
+        <div className="relative h-dvh w-screen overflow-hidden bg-black text-white select-none">
             <div
                 ref={hostRef}
                 className="fixed inset-0 z-0"
-                aria-label="Piano 3D de 61 teclas C2 a C7"
+                aria-label={`Piano 3D de ${keyboardRange} teclas (${rangeBounds.label})`}
                 role="application"
                 onPointerDown={() => setPanelOpen(false)}
             />
 
             <TopBar
+                zen={zen}
+                dimmed={dimmed}
+                songsOpen={songsOpen}
+                onOpenSongs={() => {
+                    setPanelOpen(false);
+                    setSongsOpen(v => !v);
+                }}
                 panelOpen={panelOpen}
-                onTogglePanel={() => setPanelOpen(v => !v)}
+                onTogglePanel={() => {
+                    setSongsOpen(false);
+                    setPanelOpen(v => !v);
+                }}
                 midi={midi}
+                sustain={sustain}
+                onToggleSustain={handleSustain}
+                atmosphere={atmosphere}
                 song={player.song}
                 playing={player.playing}
                 rate={player.rate}
                 learnMode={player.learnMode}
                 scene={scene}
-                onOpenFile={() => fileRef.current?.click()}
-                onCloseSong={() => loadSong(null)}
-                onListen={() => player.setLearnMode(false)}
-                onLearn={() => {
-                    player.setLearnMode(true);
-                    if (!player.song) fileRef.current?.click();
+                onModeChange={handleModeChange}
+                onCloseSong={() => {
+                    player.setLearnMode(false);
+                    loadSong(null);
                 }}
+                onMidiClick={handleMidiClick}
+                settingsPopover={
+                    <StudioPanel
+                        open={panelOpen && !zen}
+                        onClose={() => setPanelOpen(false)}
+                        initialTab={settingsTab}
+                        atmosphere={atmosphere}
+                        onAtmosphere={setAtmosphere}
+                        instrument={instrument}
+                        onInstrument={changeInstrument}
+                        keyboardRange={keyboardRange}
+                        onKeyboardRange={setKeyboardRange}
+                        view={view}
+                        onView={setView}
+                        labelMode={labelMode}
+                        onLabelMode={setLabelMode}
+                        volume={volume}
+                        onVolume={setVolume}
+                        midi={midi}
+                    />
+                }
             />
 
-            <StudioPanel
-                open={panelOpen}
-                onClose={() => setPanelOpen(false)}
-                instrument={instrument}
-                onInstrument={changeInstrument}
-                sustain={sustain}
-                onToggleSustain={handleSustain}
-                volume={volume}
-                onVolume={setVolume}
-                midi={midi}
-                labelMode={labelMode}
-                onLabelMode={setLabelMode}
-                view={view}
-                onView={setView}
+            <SongModal
+                open={songsOpen && !zen}
+                onClose={() => setSongsOpen(false)}
+                atmosphere={atmosphere}
+                activeSong={player.song}
+                onSelectDemo={(id, withWait) => void handleSelectDemo(id, withWait)}
+                onPickMidiFile={() => fileRef.current?.click()}
+                onDropMidiFile={file => void handleFile(file)}
+                onSubmitVirtualPiano={(notation, withWait) => void handleVirtualPiano(notation, withWait)}
             />
+
+            {/* Subtle Zen exit whisper */}
+            {zen && (
+                <button
+                    type="button"
+                    onClick={() => setZen(false)}
+                    className="glass-capsule fixed right-4 top-[14px] z-30 rounded-full px-3 py-1.5 font-mono text-[10.5px] text-white/40 opacity-35 transition-opacity hover:text-white/85 hover:opacity-100 cursor-pointer"
+                    title="Salir de modo Zen (Tab)"
+                >
+                    Tab
+                </button>
+            )}
 
             {error && (
-                <p className="fixed inset-x-0 top-9 z-30 border-b border-red-400/10 bg-black/60 px-4 py-1.5 text-center text-[11.5px] text-red-200/90 backdrop-blur-md">
+                <div className="glass-capsule fixed left-1/2 top-[108px] z-50 -translate-x-1/2 rounded-full border-red-400/25 px-4 py-1.5 text-[11.5px] text-red-200/95">
                     {error}
-                </p>
+                </div>
             )}
 
             <input
@@ -259,9 +471,17 @@ export default function App() {
             />
 
             {dragging && (
-                <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm">
-                    <div className="text-center">
-                        <p className="text-lg font-medium tracking-tight text-emerald-200">Suelta tu archivo .mid</p>
+                <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6 backdrop-blur-md">
+                    <div
+                        className="spotlight-modal flex flex-col items-center gap-2 rounded-2xl px-10 py-8 text-center"
+                        style={{ borderColor: `${accent}55`, boxShadow: `0 0 60px ${accent}20` }}
+                    >
+                        <span
+                            className="h-2 w-2 rounded-full"
+                            style={{ backgroundColor: accent, boxShadow: `0 0 12px ${accent}` }}
+                        />
+                        <p className="text-[14px] font-medium tracking-tight text-white">Suelta tu archivo .mid</p>
+                        <p className="font-mono text-[10.5px] text-white/42">88 teclas · A0–C8</p>
                     </div>
                 </div>
             )}
