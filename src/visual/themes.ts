@@ -1,207 +1,218 @@
 import * as THREE from "three";
 
 // ---------------------------------------------------------------------------
-// Atmósferas duales armónicas de estudio (Cero arcoíris de 12 colores)
+// Adaptive Wallpaper Palette & Presets (Klementine-style calm optical craft)
 // ---------------------------------------------------------------------------
-export type AtmosphereId = "nocturno" | "obsidiana" | "abismo";
 
-export const ATMOSPHERE_ORDER: readonly AtmosphereId[] = [
-    "nocturno",
-    "obsidiana",
-    "abismo",
+export type BuiltinWallpaperId = "dusk-window" | "forest-teal" | "lamp-study" | "twilight-indigo";
+export type WallpaperId = BuiltinWallpaperId | "custom";
+
+export const BUILTIN_WALLPAPER_ORDER: readonly BuiltinWallpaperId[] = [
+    "dusk-window",
+    "forest-teal",
+    "lamp-study",
+    "twilight-indigo",
 ] as const;
 
-export interface AtmosphereSpec {
-    id: AtmosphereId;
+export interface AdaptivePalette {
+    /** Cool / secondary tone for left hand & lower register */
+    leftHex: string;
+    leftHighlightHex: string;
+    /** Warm / primary tone for right hand & upper register */
+    rightHex: string;
+    rightHighlightHex: string;
+    /** Luminous HUD accent for active pills & playback progress */
+    accentHex: string;
+    /** Ambient sky/bounce light color for 3D keyboard integration */
+    ambientHex: string;
+    /** Smoked-glass dark base RGB ("r, g, b") tinted subtly from wallpaper mood */
+    hudSurfaceRgb: string;
+    /** Secondary deeper smoked-glass RGB ("r, g, b") for popovers & wells */
+    hudDeepRgb: string;
+    /** Subtle ambient border highlight RGB ("r, g, b") */
+    hudBorderRgb: string;
+}
+
+export interface WallpaperPresetSpec {
+    id: BuiltinWallpaperId;
     label: string;
-    tonePair: string;
-    accent: string;
-    coolSwatch: string;
-    warmSwatch: string;
-    vignetteGlow: string;
-    chordBloomTint: string;
-    chordBloomBoost: number;
-    bassPrimary: string;
-    bassHighlight: string;
-    treblePrimary: string;
-    trebleHighlight: string;
-    horizonCenter: string;
-    coreTint: string;
+    swatchA: string;
+    swatchB: string;
+    swatchC: string;
+    fallbackPalette: AdaptivePalette;
 }
 
-export const ATMOSPHERES: Record<AtmosphereId, AtmosphereSpec> = {
-    nocturno: {
-        id: "nocturno",
-        label: "Nocturno",
-        tonePair: "Zafiro · Champán",
-        accent: "#8abfff",
-        coolSwatch: "#66b2ff",
-        warmSwatch: "#f3bd68",
-        vignetteGlow: "#26190e",
-        chordBloomTint: "#f6c97e",
-        chordBloomBoost: 1.18,
-        bassPrimary: "#66b2ff",
-        bassHighlight: "#b8dcff",
-        treblePrimary: "#f3bd68",
-        trebleHighlight: "#ffedd2",
-        horizonCenter: "#cbd6e6",
-        coreTint: "#fff9ef",
+export const WALLPAPER_PRESETS: Record<BuiltinWallpaperId, WallpaperPresetSpec> = {
+    "dusk-window": {
+        id: "dusk-window",
+        label: "Atardecer",
+        swatchA: "#2c243b",
+        swatchB: "#7a4d5c",
+        swatchC: "#d99662",
+        fallbackPalette: {
+            leftHex: "#5bb8f5",
+            leftHighlightHex: "#c9ebff",
+            rightHex: "#f7a44c",
+            rightHighlightHex: "#ffe6c4",
+            accentHex: "#f7aa56",
+            ambientHex: "#b89088",
+            hudSurfaceRgb: "24, 21, 31",
+            hudDeepRgb: "16, 14, 22",
+            hudBorderRgb: "238, 214, 198",
+        },
     },
-    obsidiana: {
-        id: "obsidiana",
-        label: "Obsidiana",
-        tonePair: "Marfil · Cobre",
-        accent: "#e69450",
-        coolSwatch: "#ebe2d3",
-        warmSwatch: "#dd7738",
-        vignetteGlow: "#2b160a",
-        chordBloomTint: "#f0944d",
-        chordBloomBoost: 1.25,
-        bassPrimary: "#D4C9B8",
-        bassHighlight: "#F6EFE4",
-        treblePrimary: "#DC7434",
-        trebleHighlight: "#FFC68E",
-        horizonCenter: "#e6b68e",
-        coreTint: "#fff7ec",
+    "forest-teal": {
+        id: "forest-teal",
+        label: "Bosque",
+        swatchA: "#0f2027",
+        swatchB: "#1e4449",
+        swatchC: "#4d8a7e",
+        fallbackPalette: {
+            leftHex: "#42d9c8",
+            leftHighlightHex: "#c4fff6",
+            rightHex: "#f5b856",
+            rightHighlightHex: "#ffecc4",
+            accentHex: "#4edcc9",
+            ambientHex: "#6fb3ac",
+            hudSurfaceRgb: "15, 27, 30",
+            hudDeepRgb: "10, 19, 22",
+            hudBorderRgb: "194, 232, 226",
+        },
     },
-    abismo: {
-        id: "abismo",
-        label: "Abismo",
-        tonePair: "Cian · Violeta",
-        accent: "#3dd8d1",
-        coolSwatch: "#20c4c7",
-        warmSwatch: "#9c72f5",
-        vignetteGlow: "#111824",
-        chordBloomTint: "#6ec4e8",
-        chordBloomBoost: 1.0,
-        bassPrimary: "#18B5B9",
-        bassHighlight: "#7AF2EE",
-        treblePrimary: "#8E63EB",
-        trebleHighlight: "#DAC5FF",
-        horizonCenter: "#5ca2e0",
-        coreTint: "#f2f8ff",
+    "lamp-study": {
+        id: "lamp-study",
+        label: "Estudio",
+        swatchA: "#1c1715",
+        swatchB: "#4e3422",
+        swatchC: "#c48440",
+        fallbackPalette: {
+            leftHex: "#68b5f2",
+            leftHighlightHex: "#cceaff",
+            rightHex: "#f7ad48",
+            rightHighlightHex: "#ffe9c2",
+            accentHex: "#f5b152",
+            ambientHex: "#b89678",
+            hudSurfaceRgb: "26, 21, 18",
+            hudDeepRgb: "18, 14, 12",
+            hudBorderRgb: "242, 222, 196",
+        },
+    },
+    "twilight-indigo": {
+        id: "twilight-indigo",
+        label: "Índigo",
+        swatchA: "#10162b",
+        swatchB: "#242c54",
+        swatchC: "#5c5b9e",
+        fallbackPalette: {
+            leftHex: "#6ed6ff",
+            leftHighlightHex: "#d6f4ff",
+            rightHex: "#e3a1ff",
+            rightHighlightHex: "#f7e3ff",
+            accentHex: "#7cdbff",
+            ambientHex: "#96a8de",
+            hudSurfaceRgb: "16, 20, 34",
+            hudDeepRgb: "11, 14, 25",
+            hudBorderRgb: "204, 218, 248",
+        },
     },
 };
 
-export const ATMOSPHERE_ACCENT: Record<AtmosphereId, string> = {
-    nocturno: ATMOSPHERES.nocturno.accent,
-    obsidiana: ATMOSPHERES.obsidiana.accent,
-    abismo: ATMOSPHERES.abismo.accent,
-};
-
-interface CompiledPalette {
-    bassPrimary: THREE.Color;
-    bassHighlight: THREE.Color;
-    treblePrimary: THREE.Color;
-    trebleHighlight: THREE.Color;
-    horizonCenter: THREE.Color;
-    coreTint: THREE.Color;
+export interface CompiledAdaptivePalette {
+    left: THREE.Color;
+    leftHighlight: THREE.Color;
+    right: THREE.Color;
+    rightHighlight: THREE.Color;
+    ambient: THREE.Color;
 }
 
-const COMPILED: Record<AtmosphereId, CompiledPalette> = {
-    nocturno: compilePalette(ATMOSPHERES.nocturno),
-    obsidiana: compilePalette(ATMOSPHERES.obsidiana),
-    abismo: compilePalette(ATMOSPHERES.abismo),
-};
-
-function compilePalette(spec: AtmosphereSpec): CompiledPalette {
+export function createCompiledPalette(p: AdaptivePalette): CompiledAdaptivePalette {
     return {
-        bassPrimary: new THREE.Color(spec.bassPrimary),
-        bassHighlight: new THREE.Color(spec.bassHighlight),
-        treblePrimary: new THREE.Color(spec.treblePrimary),
-        trebleHighlight: new THREE.Color(spec.trebleHighlight),
-        horizonCenter: new THREE.Color(spec.horizonCenter),
-        coreTint: new THREE.Color(spec.coreTint),
+        left: new THREE.Color(p.leftHex),
+        leftHighlight: new THREE.Color(p.leftHighlightHex),
+        right: new THREE.Color(p.rightHex),
+        rightHighlight: new THREE.Color(p.rightHighlightHex),
+        ambient: new THREE.Color(p.ambientHex),
     };
+}
+
+export function copyPaletteInto(target: CompiledAdaptivePalette, p: AdaptivePalette) {
+    target.left.set(p.leftHex);
+    target.leftHighlight.set(p.leftHighlightHex);
+    target.right.set(p.rightHex);
+    target.rightHighlight.set(p.rightHighlightHex);
+    target.ambient.set(p.ambientHex);
+}
+
+export function lerpCompiledPalette(
+    cur: CompiledAdaptivePalette,
+    tgt: CompiledAdaptivePalette,
+    alpha: number,
+) {
+    cur.left.lerp(tgt.left, alpha);
+    cur.leftHighlight.lerp(tgt.leftHighlight, alpha);
+    cur.right.lerp(tgt.right, alpha);
+    cur.rightHighlight.lerp(tgt.rightHighlight, alpha);
+    cur.ambient.lerp(tgt.ambient, alpha);
 }
 
 // Pre-allocated scratch colors (zero runtime GC allocations)
-const _tmpCool = new THREE.Color();
-const _tmpWarm = new THREE.Color();
-const _softWhite = new THREE.Color("#fffaf2");
-
-export interface HorizonColors {
-    left: THREE.Color;
-    center: THREE.Color;
-    right: THREE.Color;
-    core: THREE.Color;
-}
-
-export function getHorizonColors(atmosphere: AtmosphereId): HorizonColors {
-    const p = COMPILED[atmosphere];
-    return {
-        left: p.bassPrimary.clone(),
-        center: p.horizonCenter.clone(),
-        right: p.treblePrimary.clone(),
-        core: p.coreTint.clone(),
-    };
-}
+const _tmpLeft = new THREE.Color();
+const _tmpRight = new THREE.Color();
+const _warmCoreWhite = new THREE.Color("#fffcf5");
 
 /**
- * Resuelve el tono armónico de una nota:
- * - En `Aprender` / reproducción de canción (`hand` definido: `1` = mano izquierda, `0` = mano derecha):
- *   separa limpiamente el tono frío (bajo/izquierda) y el tono cálido (agudo/derecha).
- * - En `Tocar` (Free Play, `hand === undefined`):
- *   funde suavemente desde el registro grave frío hasta el registro agudo cálido a lo largo del teclado,
- *   con un sutil brillo armónico en acordes (`chordShimmer` 0..1) para que cualquier acorde luzca cohesivo.
- * Cero asignaciones por fotograma: escribe directamente en `out`.
+ * Resuelve el color adaptativo de una nota a partir de la paleta extraída del fondo:
+ * - En modo canción / aprendizaje (`hand` definido):
+ *     - Mano izquierda (`hand === 1`): tono izquierdo/frío de la paleta
+ *     - Mano derecha (`hand === 0`): tono derecho/cálido de la paleta
+ * - En interpretación libre (`hand === undefined`):
+ *     - Fundido continuo izquierda -> derecha según registro, con leve matiz armónico en acordes.
  */
-export function resolveNoteColor(
+export function resolveAdaptiveNoteColor(
     out: THREE.Color,
-    atmosphere: AtmosphereId,
+    palette: CompiledAdaptivePalette,
     midi: number,
     hand?: 0 | 1,
     chordShimmer = 0,
 ): THREE.Color {
-    const p = COMPILED[atmosphere];
-
     if (hand !== undefined) {
         if (hand === 1) {
-            const reg = Math.max(0, Math.min(1, (midi - 24) / 42));
-            return out.copy(p.bassPrimary).lerp(p.bassHighlight, reg * 0.52);
+            const reg = Math.max(0, Math.min(1, (midi - 28) / 40));
+            return out.copy(palette.left).lerp(palette.leftHighlight, reg * 0.34);
         }
-        const reg = Math.max(0, Math.min(1, (midi - 54) / 42));
-        return out.copy(p.treblePrimary).lerp(p.trebleHighlight, reg * 0.48);
+        const reg = Math.max(0, Math.min(1, (midi - 54) / 40));
+        return out.copy(palette.right).lerp(palette.rightHighlight, reg * 0.32);
     }
 
-    // Free Play ("Tocar"): transición continua grave -> agudo con brillo armónico sutil en acordes
-    const rawT = Math.max(0, Math.min(1, (midi - 34) / (86 - 34)));
+    const rawT = Math.max(0, Math.min(1, (midi - 36) / (86 - 36)));
     let s = rawT * rawT * (3 - 2 * rawT);
 
     if (chordShimmer > 0.001) {
-        // Desfase armónico delicado por intervalos (terceras/quintas) sin salir de la paleta dual
-        const harmonicPhase = Math.sin(midi * 2.0943951) * 0.085 * chordShimmer;
-        s = Math.max(0, Math.min(1, s + harmonicPhase));
+        s = Math.max(0, Math.min(1, s + Math.sin(midi * 2.0943951) * 0.06 * chordShimmer));
     }
 
-    const coolLift = Math.min(1, s * 0.72 + chordShimmer * 0.14);
-    const warmLift = Math.min(1, Math.max(0, (s - 0.32) / 0.68) * 0.56 + chordShimmer * 0.16);
+    _tmpLeft.copy(palette.left).lerp(palette.leftHighlight, Math.min(1, s * 0.42 + chordShimmer * 0.12));
+    _tmpRight.copy(palette.right).lerp(palette.rightHighlight, Math.min(1, Math.max(0, (s - 0.35) / 0.65) * 0.38));
 
-    _tmpCool.copy(p.bassPrimary).lerp(p.bassHighlight, coolLift);
-    _tmpWarm.copy(p.treblePrimary).lerp(p.trebleHighlight, warmLift);
-
-    return out.copy(_tmpCool).lerp(_tmpWarm, s);
+    return out.copy(_tmpLeft).lerp(_tmpRight, s);
 }
 
-/**
- * Núcleo luminoso cálido-perlado tintado por la nota (evita saturación blanca en acordes).
- */
+/** Núcleo óptico cálido-blanco tintado suavemente por la nota. */
 export function resolveCoreColor(out: THREE.Color, noteColor: THREE.Color): THREE.Color {
-    return out.copy(noteColor).lerp(_softWhite, 0.52);
+    return out.copy(noteColor).lerp(_warmCoreWhite, 0.56);
 }
 
-/** Tono para motas de polvo luminoso y bordes especulares. */
-export function resolveSparkColor(out: THREE.Color, noteColor: THREE.Color): THREE.Color {
-    return out.copy(noteColor).lerp(_softWhite, 0.34);
-}
-
-export function resolveNoteHex(atmosphere: AtmosphereId, midi: number, hand?: 0 | 1): string {
-    const c = resolveNoteColor(new THREE.Color(), atmosphere, midi, hand);
+export function resolveAdaptiveHex(
+    palette: CompiledAdaptivePalette,
+    midi: number,
+    hand?: 0 | 1,
+): string {
+    const c = resolveAdaptiveNoteColor(new THREE.Color(), palette, midi, hand);
     return `#${c.getHexString()}`;
 }
 
 // ---------------------------------------------------------------------------
-// Rangos de teclado (61 por defecto / 76 / 88 teclas)
+// Rangos de teclado (61 / 76 / 88 teclas)
 // ---------------------------------------------------------------------------
 export type KeyboardRange = 61 | 76 | 88;
 export const KEYBOARD_RANGES: readonly KeyboardRange[] = [61, 76, 88] as const;

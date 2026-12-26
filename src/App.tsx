@@ -1,35 +1,47 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
 import { audio, type InstrumentId } from "./audio/engine";
+import { EyeIcon, UploadIcon } from "./components/icons";
 import { SongModal } from "./components/SongModal";
-import { StudioPanel, type SettingsTab } from "./components/StudioPanel";
-import { TopBar, type DockMode } from "./components/TopBar";
+import { StudioPanel } from "./components/StudioPanel";
+import { TopBar, type ActiveMenu } from "./components/TopBar";
 import { notes } from "./input/noteBus";
 import { useComputerKeyboard } from "./input/useComputerKeyboard";
 import { midiManager } from "./input/webmidi";
 import {
     KEY_LABEL_ORDER,
+    MAX_BASE_OCTAVE,
+    MIN_BASE_OCTAVE,
     detectLayoutLabels,
     fallbackLabels,
     labelsForMax,
+    labelsForOctave,
     type KeyLabelMode,
+    type KeyMapMode,
 } from "./lib/keymap";
 import { computeLayout, noteName } from "./lib/notes";
-import { DEMO_SPECS, getDemoSong } from "./player/demos";
+import { getDemoSong } from "./player/demos";
 import { player } from "./player/player";
 import { parseMidiFile, type Song } from "./player/song";
 import { parseVirtualPiano } from "./player/virtualPiano";
 import { INSTRUMENT_DECAY } from "./studio/genres";
 import { Piano3DScene } from "./visual/Piano3DScene";
 import {
-    ATMOSPHERE_ACCENT,
-    ATMOSPHERE_ORDER,
+    BUILTIN_WALLPAPER_ORDER,
     KEYBOARD_RANGES,
     KEYBOARD_RANGE_BOUNDS,
     VIEW_ORDER,
-    type AtmosphereId,
+    WALLPAPER_PRESETS,
+    type AdaptivePalette,
     type CameraView,
     type KeyboardRange,
+    type WallpaperId,
 } from "./visual/themes";
+import {
+    buildWallpaperRender,
+    clearCustomWallpaper,
+    loadCustomWallpaper,
+    saveCustomWallpaper,
+} from "./visual/wallpaper";
 
 function usePersisted<T extends string | number | boolean>(
     key: string,
@@ -62,11 +74,15 @@ function usePersisted<T extends string | number | boolean>(
 
 const isView = (v: unknown): v is CameraView => (VIEW_ORDER as readonly unknown[]).includes(v);
 const isLabelMode = (v: unknown): v is KeyLabelMode => (KEY_LABEL_ORDER as readonly unknown[]).includes(v);
-const isAtmosphere = (v: unknown): v is AtmosphereId => (ATMOSPHERE_ORDER as readonly unknown[]).includes(v);
+const isWallpaperId = (v: unknown): v is WallpaperId =>
+    v === "custom" || (BUILTIN_WALLPAPER_ORDER as readonly unknown[]).includes(v);
+const isBlur = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 44;
+const isDim = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0.1 && v <= 0.75;
 const isRange = (v: unknown): v is KeyboardRange => (KEYBOARD_RANGES as readonly unknown[]).includes(v);
+const isKeyMapMode = (v: unknown): v is KeyMapMode => v === "max" || v === "real";
+const isOctave = (v: unknown): v is number =>
+    typeof v === "number" && Number.isInteger(v) && v >= MIN_BASE_OCTAVE && v <= MAX_BASE_OCTAVE;
 const migrateView = (v: unknown) => (v === "low" ? "cinematic" : v);
-
-const noopOctave = () => {};
 
 const isEditableElement = (el: EventTarget | null) => {
     if (!(el instanceof HTMLElement)) return false;
@@ -75,14 +91,21 @@ const isEditableElement = (el: EventTarget | null) => {
 
 export default function App() {
     const [songsOpen, setSongsOpen] = useState(false);
-    const [panelOpen, setPanelOpen] = useState(false);
-    const [settingsTab, setSettingsTab] = useState<SettingsTab>("instrument");
+    const [activeMenu, setActiveMenu] = useState<ActiveMenu>(null);
     const [zen, setZen] = useState(false);
-    const [dimmed, setDimmed] = useState(false);
     const [instrument, setInstrumentState] = useState<InstrumentId>("grand");
     const [volume, setVolume] = useState(0.92);
-    const [atmosphere, setAtmosphere] = usePersisted<AtmosphereId>("atmosphere", "nocturno", isAtmosphere);
+
+    const [wallpaperId, setWallpaperId] = usePersisted<WallpaperId>("wallpaperId", "dusk-window", isWallpaperId);
+    const [blurPx, setBlurPx] = usePersisted<number>("wallpaperBlur", 22, isBlur);
+    const [dimAmount, setDimAmount] = usePersisted<number>("wallpaperDim", 0.36, isDim);
+    const [customBlob, setCustomBlob] = useState<Blob | null>(null);
+    const [customLoaded, setCustomLoaded] = useState(false);
+    const [palette, setPalette] = useState<AdaptivePalette>(() => WALLPAPER_PRESETS["dusk-window"].fallbackPalette);
+
     const [keyboardRange, setKeyboardRange] = usePersisted<KeyboardRange>("keyRange", 61, isRange);
+    const [keyMapMode, setKeyMapMode] = usePersisted<KeyMapMode>("keyMapMode", "max", isKeyMapMode);
+    const [baseOctave, setBaseOctave] = usePersisted<number>("baseOctave", 3, isOctave);
     const [labelMode, setLabelMode] = usePersisted<KeyLabelMode>("labelMode", "pc", isLabelMode);
     const [view, setView] = usePersisted<CameraView>("view3d", "studio", isView, migrateView);
     const [pcLabels, setPcLabels] = useState<Record<string, string>>(() => fallbackLabels());
@@ -91,25 +114,64 @@ export default function App() {
     const [scene, setScene] = useState<Piano3DScene | null>(null);
 
     const hostRef = useRef<HTMLDivElement>(null);
-    const fileRef = useRef<HTMLInputElement>(null);
-    const dimTimerRef = useRef<number | null>(null);
-    const initRef = useRef({ view, labelMode, atmosphere });
+    const midiFileRef = useRef<HTMLInputElement>(null);
+    const bgFileRef = useRef<HTMLInputElement>(null);
+    const renderGenRef = useRef(0);
+    const initRef = useRef({ view, labelMode, palette });
 
     const midi = useSyncExternalStore(midiManager.subscribe, midiManager.getSnapshot);
     const [, bump] = useReducer((x: number) => x + 1, 0);
     useEffect(() => player.subscribe(() => bump()), []);
     useEffect(() => audio.subscribe(() => bump()), []);
 
-    // Preserve 61-key QWERTY MAX mapping (KeyboardEvent.code) + Space sustain pedal
-    useComputerKeyboard("max", 3, noopOctave);
+    // Preserve physical KeyboardEvent.code mapping (MAX 61-key default or Real 2-octave) + Space sustain
+    useComputerKeyboard(keyMapMode, baseOctave, setBaseOctave);
 
     useEffect(() => audio.setInstrument(instrument), [instrument]);
     useEffect(() => audio.setVolume(volume), [volume]);
 
-    // Sync CSS accent variable cleanly with active Atmosphere
+    // Load persisted custom wallpaper from IndexedDB once on startup
     useEffect(() => {
-        document.documentElement.style.setProperty("--lumi-accent", ATMOSPHERE_ACCENT[atmosphere]);
-    }, [atmosphere]);
+        let cancelled = false;
+        void loadCustomWallpaper().then(stored => {
+            if (cancelled) return;
+            if (stored) {
+                setCustomBlob(stored.blob);
+            } else if (wallpaperId === "custom") {
+                setWallpaperId("dusk-window");
+            }
+            setCustomLoaded(true);
+        });
+        return () => {
+            cancelled = true;
+        };
+    }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+    // Sync Klementine smoked-glass HUD CSS tokens smoothly with auto-extracted wallpaper palette
+    useEffect(() => {
+        const root = document.documentElement.style;
+        root.setProperty("--lumi-accent", palette.accentHex);
+        root.setProperty("--klem-surface-rgb", palette.hudSurfaceRgb);
+        root.setProperty("--klem-deep-rgb", palette.hudDeepRgb);
+        root.setProperty("--klem-border-rgb", palette.hudBorderRgb);
+    }, [palette]);
+
+    // Pre-blur wallpaper offscreen once per change (zero runtime blur cost) and feed texture + palette to 3D scene
+    useEffect(() => {
+        if (!scene) return;
+        if (wallpaperId === "custom" && !customLoaded) return;
+
+        const gen = ++renderGenRef.current;
+        const timer = window.setTimeout(() => {
+            void buildWallpaperRender(wallpaperId, blurPx, dimAmount, customBlob).then(rendered => {
+                if (gen !== renderGenRef.current) return;
+                setPalette(rendered.palette);
+                scene.setWallpaper(rendered.canvas, rendered.palette, rendered.aspect);
+            });
+        }, 35);
+
+        return () => window.clearTimeout(timer);
+    }, [scene, wallpaperId, blurPx, dimAmount, customBlob, customLoaded]);
 
     // Keyboard layout + MIDI auto-scan + AudioContext unlock
     useEffect(() => {
@@ -127,15 +189,17 @@ export default function App() {
         };
     }, []);
 
-    // Tab key toggles full Zen mode cleanly (unless typing in Spotlight modal input)
+    // Zen mode shortcut: Alt+H (keeps bare KeyH free for G5 in MAX keyboard mapping) and Tab
     useEffect(() => {
         const onKeyDown = (e: KeyboardEvent) => {
             if (songsOpen || isEditableElement(e.target)) return;
-            if (e.code === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            const isAltH = e.code === "KeyH" && e.altKey && !e.ctrlKey && !e.metaKey;
+            const isTab = e.code === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey;
+            if (isAltH || isTab) {
                 e.preventDefault();
                 setZen(prev => {
                     const next = !prev;
-                    if (next) setPanelOpen(false);
+                    if (next) setActiveMenu(null);
                     return next;
                 });
             }
@@ -144,56 +208,12 @@ export default function App() {
         return () => window.removeEventListener("keydown", onKeyDown);
     }, [songsOpen]);
 
-    // Smooth auto-dim after 3s of continuous playing (stays awake when Wait Mode is paused waiting for user)
-    const isWaitingForNote = player.learnMode && player.waitingFor.size > 0;
-    useEffect(() => {
-        const isActivelyFlowing = () =>
-            (player.playing && !(player.learnMode && player.waitingFor.size > 0)) || notes.active.size > 0;
-
-        const scheduleDim = () => {
-            if (dimTimerRef.current !== null) window.clearTimeout(dimTimerRef.current);
-            setDimmed(false);
-            dimTimerRef.current = window.setTimeout(() => {
-                if (isActivelyFlowing()) setDimmed(true);
-            }, 3000);
-        };
-
-        const unsubNote = notes.on((_midi, on) => {
-            if (on) {
-                if (dimTimerRef.current !== null) window.clearTimeout(dimTimerRef.current);
-                dimTimerRef.current = window.setTimeout(() => {
-                    if (isActivelyFlowing()) setDimmed(true);
-                }, 3000);
-            } else if (!isActivelyFlowing()) {
-                if (dimTimerRef.current !== null) window.clearTimeout(dimTimerRef.current);
-                setDimmed(false);
-            }
-        });
-
-        const onPointerMove = (e: PointerEvent) => {
-            if (e.clientY < 130) {
-                scheduleDim();
-            }
-        };
-
-        if (isActivelyFlowing()) {
-            scheduleDim();
-        } else {
-            if (dimTimerRef.current !== null) window.clearTimeout(dimTimerRef.current);
-            setDimmed(false);
-        }
-
-        window.addEventListener("pointermove", onPointerMove, { passive: true });
-        return () => {
-            unsubNote();
-            window.removeEventListener("pointermove", onPointerMove);
-            if (dimTimerRef.current !== null) window.clearTimeout(dimTimerRef.current);
-        };
-    }, [player.playing, isWaitingForNote]);
-
     const rangeBounds = KEYBOARD_RANGE_BOUNDS[keyboardRange];
     const layout = useMemo(() => computeLayout(rangeBounds.lo, rangeBounds.hi), [rangeBounds.lo, rangeBounds.hi]);
-    const pcLabelMap = useMemo(() => labelsForMax(pcLabels), [pcLabels]);
+    const pcLabelMap = useMemo(
+        () => (keyMapMode === "max" ? labelsForMax(pcLabels) : labelsForOctave(baseOctave, pcLabels)),
+        [keyMapMode, baseOctave, pcLabels],
+    );
     const keyLabels = useMemo(() => {
         if (labelMode === "off") return new Map<number, string>();
         if (labelMode === "pc") return pcLabelMap;
@@ -208,7 +228,7 @@ export default function App() {
     useEffect(() => {
         const s = new Piano3DScene(hostRef.current!, initialLayoutRef.current, {
             view: initRef.current.view,
-            atmosphere: initRef.current.atmosphere,
+            initialPalette: initRef.current.palette,
             showLabels: initRef.current.labelMode !== "off",
         });
         setScene(s);
@@ -220,8 +240,8 @@ export default function App() {
     }, []);
 
     useEffect(() => scene?.setLayout(layout), [scene, layout]);
-    useEffect(() => scene?.setAtmosphere(atmosphere), [scene, atmosphere]);
     useEffect(() => scene?.setView(view), [scene, view]);
+    useEffect(() => scene?.setHudReservedPx(zen ? 8 : 62), [scene, zen]);
     useEffect(() => {
         if (!scene) return;
         scene.setLabels(keyLabels);
@@ -251,28 +271,7 @@ export default function App() {
         [loadSong],
     );
 
-    const handleModeChange = useCallback(
-        (mode: DockMode) => {
-            if (mode === "play") {
-                player.setLearnMode(false);
-                loadSong(null);
-                return;
-            }
-            // Entering Aprender mode: enable Espera (Wait Mode) and ensure a piece is ready
-            player.setLearnMode(true);
-            if (!player.song) {
-                const defaultDemo = getDemoSong(DEMO_SPECS[0].id);
-                loadSong(defaultDemo);
-                player.setLearnMode(true);
-                void audio.unlock().then(() => player.play());
-            } else if (!player.playing) {
-                void audio.unlock().then(() => player.play());
-            }
-        },
-        [loadSong],
-    );
-
-    const handleFile = useCallback(
+    const handleMidiFile = useCallback(
         async (file: File | undefined | null) => {
             if (!file) return;
             try {
@@ -290,6 +289,27 @@ export default function App() {
         },
         [loadSong, showError],
     );
+
+    const handleImageUpload = useCallback(
+        async (file: File | undefined | null) => {
+            if (!file) return;
+            if (!file.type.startsWith("image/")) {
+                showError("Selecciona un archivo de imagen válido (JPG, PNG, WebP).");
+                return;
+            }
+            const stored = await saveCustomWallpaper(file);
+            setCustomBlob(stored.blob);
+            setWallpaperId("custom");
+            setError(null);
+        },
+        [setWallpaperId, showError],
+    );
+
+    const handleClearCustomWallpaper = useCallback(() => {
+        void clearCustomWallpaper();
+        setCustomBlob(null);
+        if (wallpaperId === "custom") setWallpaperId("dusk-window");
+    }, [wallpaperId, setWallpaperId]);
 
     const handleVirtualPiano = useCallback(
         async (notation: string, withWait: boolean) => {
@@ -317,16 +337,7 @@ export default function App() {
         audio.setSustain(!audio.sustain);
     }, []);
 
-    const handleMidiClick = useCallback(() => {
-        if (midi.devices.length === 0) {
-            void midiManager.scan();
-        } else {
-            setSettingsTab("instrument");
-            setPanelOpen(v => !v);
-        }
-    }, [midi.devices.length]);
-
-    // Full-screen Drag & Drop for .mid files
+    // Full-screen Drag & Drop for .mid files (and images!)
     useEffect(() => {
         let depth = 0;
         const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes("Files");
@@ -352,8 +363,19 @@ export default function App() {
             depth = 0;
             setDragging(false);
             setSongsOpen(false);
+            setActiveMenu(null);
             const files = Array.from(e.dataTransfer?.files ?? []);
-            void handleFile(files.find(x => /\.(mid|midi)$/i.test(x.name)) ?? files[0]);
+            const midiFile = files.find(x => /\.(mid|midi)$/i.test(x.name));
+            if (midiFile) {
+                void handleMidiFile(midiFile);
+                return;
+            }
+            const imgFile = files.find(x => x.type.startsWith("image/"));
+            if (imgFile) {
+                void handleImageUpload(imgFile);
+                return;
+            }
+            if (files[0]) void handleMidiFile(files[0]);
         };
         window.addEventListener("dragenter", enter);
         window.addEventListener("dragover", over);
@@ -365,79 +387,102 @@ export default function App() {
             window.removeEventListener("dragleave", leave);
             window.removeEventListener("drop", drop);
         };
-    }, [handleFile]);
+    }, [handleMidiFile, handleImageUpload]);
 
     const sustain = audio.sustain;
-    const accent = ATMOSPHERE_ACCENT[atmosphere];
 
     return (
-        <div className="relative h-dvh w-screen overflow-hidden bg-black text-white select-none">
+        <div className="relative h-dvh w-screen overflow-hidden select-none">
             <div
                 ref={hostRef}
                 className="fixed inset-0 z-0"
                 aria-label={`Piano 3D de ${keyboardRange} teclas (${rangeBounds.label})`}
                 role="application"
-                onPointerDown={() => setPanelOpen(false)}
+                onPointerDown={() => setActiveMenu(null)}
             />
 
             <TopBar
                 zen={zen}
-                dimmed={dimmed}
+                onEnterZen={() => {
+                    setActiveMenu(null);
+                    setSongsOpen(false);
+                    setZen(true);
+                }}
                 songsOpen={songsOpen}
                 onOpenSongs={() => {
-                    setPanelOpen(false);
+                    setActiveMenu(null);
                     setSongsOpen(v => !v);
                 }}
-                panelOpen={panelOpen}
-                onTogglePanel={() => {
+                activeMenu={activeMenu}
+                onToggleMenu={menu => {
                     setSongsOpen(false);
-                    setPanelOpen(v => !v);
+                    setActiveMenu(cur => (cur === menu ? null : menu));
                 }}
-                midi={midi}
-                sustain={sustain}
-                onToggleSustain={handleSustain}
-                atmosphere={atmosphere}
+                palette={palette}
                 song={player.song}
                 playing={player.playing}
                 rate={player.rate}
                 learnMode={player.learnMode}
+                loopA={player.loopA}
+                loopB={player.loopB}
+                loopEnabled={player.loopEnabled}
                 scene={scene}
-                onModeChange={handleModeChange}
                 onCloseSong={() => {
                     player.setLearnMode(false);
                     loadSong(null);
                 }}
-                onMidiClick={handleMidiClick}
-                settingsPopover={
-                    <StudioPanel
-                        open={panelOpen && !zen}
-                        onClose={() => setPanelOpen(false)}
-                        initialTab={settingsTab}
-                        atmosphere={atmosphere}
-                        onAtmosphere={setAtmosphere}
-                        instrument={instrument}
-                        onInstrument={changeInstrument}
-                        keyboardRange={keyboardRange}
-                        onKeyboardRange={setKeyboardRange}
-                        view={view}
-                        onView={setView}
-                        labelMode={labelMode}
-                        onLabelMode={setLabelMode}
-                        volume={volume}
-                        onVolume={setVolume}
-                        midi={midi}
-                    />
-                }
+            />
+
+            {/* Viewport-anchored compact popovers (strictly fixed at top: 62px right under the top bar) */}
+            <StudioPanel
+                activeMenu={zen ? null : activeMenu}
+                onClose={() => setActiveMenu(null)}
+                wallpaperId={wallpaperId}
+                onSelectWallpaper={setWallpaperId}
+                hasCustomWallpaper={customBlob !== null}
+                onPickCustomWallpaper={() => bgFileRef.current?.click()}
+                onClearCustomWallpaper={handleClearCustomWallpaper}
+                blurPx={blurPx}
+                onBlurPx={setBlurPx}
+                dimAmount={dimAmount}
+                onDimAmount={setDimAmount}
+                palette={palette}
+                instrument={instrument}
+                onInstrument={changeInstrument}
+                audioLoadState={audio.loadState}
+                volume={volume}
+                onVolume={setVolume}
+                sustain={sustain}
+                onToggleSustain={handleSustain}
+                keyboardRange={keyboardRange}
+                onKeyboardRange={setKeyboardRange}
+                keyMapMode={keyMapMode}
+                onKeyMapMode={setKeyMapMode}
+                baseOctave={baseOctave}
+                onBaseOctave={setBaseOctave}
+                view={view}
+                onView={setView}
+                labelMode={labelMode}
+                onLabelMode={setLabelMode}
+                song={player.song}
+                rate={player.rate}
+                handFilter={player.handFilter}
+                loopA={player.loopA}
+                loopB={player.loopB}
+                loopEnabled={player.loopEnabled}
+                midi={midi}
             />
 
             <SongModal
                 open={songsOpen && !zen}
                 onClose={() => setSongsOpen(false)}
-                atmosphere={atmosphere}
+                palette={palette}
                 activeSong={player.song}
+                learnMode={player.learnMode}
+                onToggleLearnMode={() => player.toggleLearnMode()}
                 onSelectDemo={(id, withWait) => void handleSelectDemo(id, withWait)}
-                onPickMidiFile={() => fileRef.current?.click()}
-                onDropMidiFile={file => void handleFile(file)}
+                onPickMidiFile={() => midiFileRef.current?.click()}
+                onDropMidiFile={file => void handleMidiFile(file)}
                 onSubmitVirtualPiano={(notation, withWait) => void handleVirtualPiano(notation, withWait)}
             />
 
@@ -446,42 +491,51 @@ export default function App() {
                 <button
                     type="button"
                     onClick={() => setZen(false)}
-                    className="glass-capsule fixed right-4 top-[14px] z-30 rounded-full px-3 py-1.5 font-mono text-[10.5px] text-white/40 opacity-35 transition-opacity hover:text-white/85 hover:opacity-100 cursor-pointer"
-                    title="Salir de modo Zen (Tab)"
+                    className="klem-bar fixed right-4 top-2.5 z-30 inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-medium opacity-55 transition-opacity hover:opacity-100"
+                    title="Mostrar barra (Alt+H o Tab)"
                 >
-                    Tab
+                    <EyeIcon width={13} height={13} />
+                    <span>Alt+H</span>
                 </button>
             )}
 
             {error && (
-                <div className="glass-capsule fixed left-1/2 top-[108px] z-50 -translate-x-1/2 rounded-full border-red-400/25 px-4 py-1.5 text-[11.5px] text-red-200/95">
+                <div className="klem-error fixed left-1/2 top-[64px] z-50 -translate-x-1/2 rounded-full px-4 py-1.5 text-[12px] font-medium">
                     {error}
                 </div>
             )}
 
             <input
-                ref={fileRef}
+                ref={midiFileRef}
                 type="file"
                 accept=".mid,.midi,audio/midi,audio/x-midi"
                 className="hidden"
                 onChange={e => {
-                    void handleFile(e.target.files?.[0]);
+                    void handleMidiFile(e.target.files?.[0]);
+                    e.target.value = "";
+                }}
+            />
+
+            <input
+                ref={bgFileRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={e => {
+                    void handleImageUpload(e.target.files?.[0]);
                     e.target.value = "";
                 }}
             />
 
             {dragging && (
-                <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6 backdrop-blur-md">
-                    <div
-                        className="spotlight-modal flex flex-col items-center gap-2 rounded-2xl px-10 py-8 text-center"
-                        style={{ borderColor: `${accent}55`, boxShadow: `0 0 60px ${accent}20` }}
-                    >
-                        <span
-                            className="h-2 w-2 rounded-full"
-                            style={{ backgroundColor: accent, boxShadow: `0 0 12px ${accent}` }}
-                        />
-                        <p className="text-[14px] font-medium tracking-tight text-white">Suelta tu archivo .mid</p>
-                        <p className="font-mono text-[10.5px] text-white/42">88 teclas · A0–C8</p>
+                <div className="klem-backdrop pointer-events-none fixed inset-0 z-50 flex items-center justify-center p-6">
+                    <div className="klem-modal flex flex-col items-center gap-2 rounded-[18px] px-8 py-6 text-center">
+                        <span className="klem-circle-btn is-active !h-9 !w-9">
+                            <UploadIcon width={15} height={15} />
+                        </span>
+                        <p className="text-[13.5px] font-medium text-[var(--klem-ink)]">
+                            Suelta .mid o imagen
+                        </p>
                     </div>
                 </div>
             )}

@@ -4,21 +4,31 @@ import type { Song, SongNote } from './song';
 
 type Listener = () => void;
 export type LearnHitHandler = (midi: number, streak: number, chordSize: number) => void;
+export type HandFilter = 'both' | 'left' | 'right';
 
 /** Ventana (en segundos de canción) para aceptar una pulsación ligeramente anticipada en Modo Aprender. */
 const EARLY_WINDOW = 0.28;
 /** Notas separadas menos de esto se agrupan como un mismo acorde simultáneo. */
 const CHORD_EPS = 0.055;
+/** Separación mínima (s) para activar un bucle A-B válido. */
+const MIN_LOOP_SPAN = 0.25;
 
 /**
  * Reproductor de archivos .mid sincronizado con Tone.Transport.seconds.
- * Soporta Modo Aprender (espera real en la línea del teclado para teclado PC y piano MIDI USB).
+ * Soporta Modo Aprender (espera real en la línea del teclado para teclado PC y piano MIDI USB),
+ * filtro de manos (Ambas / Izquierda / Derecha) y bucle A-B opcional.
  */
 class SongPlayer {
   song: Song | null = null;
   playing = false;
   rate = 1;
   learnMode = false;
+  handFilter: HandFilter = 'both';
+
+  /** Marcadores de bucle A-B (en segundos de canción). */
+  loopA: number | null = null;
+  loopB: number | null = null;
+  loopEnabled = false;
 
   /** Teclas exactas que el usuario debe pulsar ahora en Modo Aprender. */
   waitingFor = new Set<number>();
@@ -45,6 +55,19 @@ class SongPlayer {
     return this.learnMode;
   }
 
+  get hasValidLoop(): boolean {
+    return (
+      this.loopA !== null &&
+      this.loopB !== null &&
+      this.loopB - this.loopA >= MIN_LOOP_SPAN
+    );
+  }
+
+  matchesHand(hand: 0 | 1): boolean {
+    if (this.handFilter === 'both') return true;
+    return this.handFilter === 'right' ? hand === 0 : hand === 1;
+  }
+
   subscribe = (fn: Listener) => {
     this.listeners.add(fn);
     return () => {
@@ -60,6 +83,9 @@ class SongPlayer {
     this.stop();
     this.song = song;
     this.streak = 0;
+    this.loopA = null;
+    this.loopB = null;
+    this.loopEnabled = false;
     this.reschedule(0);
     this.emit();
   }
@@ -78,7 +104,9 @@ class SongPlayer {
     const song = this.song;
     if (!song) return;
     const rate = this.rate;
-    const events = song.notes.map((n) => ({ time: n.time / rate, n }));
+    const events = song.notes
+      .filter((n) => this.matchesHand(n.hand))
+      .map((n) => ({ time: n.time / rate, n }));
     this.part = new Tone.Part((time, ev) => {
       // En Modo Aprender el usuario toca las notas manualmente; no suenan automáticamente.
       if (this.learnMode) return;
@@ -97,14 +125,20 @@ class SongPlayer {
     this.waitGroupSize = 1;
     const notes = this.song?.notes ?? [];
     let i = 0;
-    while (i < notes.length && notes[i].time < songTime - 0.001) i++;
+    while (i < notes.length && (notes[i].time < songTime - 0.001 || !this.matchesHand(notes[i].hand))) i++;
     this.cursor = i;
   }
 
   async play() {
     if (!this.song) return;
     await audio.unlock();
-    if (this.time >= this.song.duration - 0.05) this.seek(0);
+    if (this.loopEnabled && this.hasValidLoop && this.loopA !== null && this.loopB !== null) {
+      if (this.time < this.loopA - 0.05 || this.time >= this.loopB - 0.05) {
+        this.seek(this.loopA);
+      }
+    } else if (this.time >= this.song.duration - 0.05) {
+      this.seek(0);
+    }
     this.transport.start();
     this.playing = true;
     this.emit();
@@ -162,6 +196,63 @@ class SongPlayer {
     this.emit();
   }
 
+  setHandFilter(filter: HandFilter) {
+    if (this.handFilter === filter) return;
+    const songTime = this.time;
+    const wasStarted = this.transport.state === 'started';
+    const wasPlaying = this.playing;
+    if (wasStarted) this.transport.pause();
+    audio.stopScheduled();
+    this.handFilter = filter;
+    this.reschedule(songTime);
+    if (wasPlaying) this.transport.start();
+    this.emit();
+  }
+
+  setLoopA(sec?: number) {
+    if (!this.song) return;
+    const t = Math.max(0, Math.min(sec ?? this.time, this.song.duration));
+    this.loopA = t;
+    if (this.loopB !== null && this.loopB - this.loopA < MIN_LOOP_SPAN) {
+      this.loopB = null;
+      this.loopEnabled = false;
+    } else if (this.loopB !== null) {
+      this.loopEnabled = true;
+    }
+    this.emit();
+  }
+
+  setLoopB(sec?: number) {
+    if (!this.song) return;
+    const t = Math.max(0, Math.min(sec ?? this.time, this.song.duration));
+    if (this.loopA === null || t - this.loopA < MIN_LOOP_SPAN) {
+      this.loopA = Math.max(0, t - Math.min(4, t));
+    }
+    this.loopB = t;
+    this.loopEnabled = this.hasValidLoop;
+    this.emit();
+  }
+
+  toggleLoop() {
+    if (!this.hasValidLoop) return;
+    this.loopEnabled = !this.loopEnabled;
+    if (this.loopEnabled && this.loopA !== null && this.loopB !== null) {
+      const cur = this.time;
+      if (cur < this.loopA || cur >= this.loopB) {
+        this.seek(this.loopA);
+      }
+    }
+    this.emit();
+  }
+
+  clearLoop() {
+    if (this.loopA === null && this.loopB === null && !this.loopEnabled) return;
+    this.loopA = null;
+    this.loopB = null;
+    this.loopEnabled = false;
+    this.emit();
+  }
+
   setLearnMode(on: boolean) {
     if (this.learnMode === on) return;
     this.learnMode = on;
@@ -211,7 +302,7 @@ class SongPlayer {
     }
   }
 
-  /** Ejecutado a 60 FPS desde el visualizador: pausa al llegar notas en Modo Aprender y detecta fin. */
+  /** Ejecutado a 60 FPS desde el visualizador: pausa al llegar notas en Modo Aprender, aplica bucle A-B y detecta fin. */
   tick() {
     const song = this.song;
     if (!song || !this.playing) return;
@@ -219,14 +310,14 @@ class SongPlayer {
 
     if (this.learnMode && this.waitingFor.size === 0) {
       const notes = song.notes;
-      while (this.cursor < notes.length && this.cleared.has(this.cursor)) {
+      while (this.cursor < notes.length && (this.cleared.has(this.cursor) || !this.matchesHand(notes[this.cursor].hand))) {
         this.cursor++;
       }
       if (this.cursor < notes.length && notes[this.cursor].time <= t) {
         const t0 = notes[this.cursor].time;
         const group: number[] = [];
         for (let i = this.cursor; i < notes.length && notes[i].time <= t0 + CHORD_EPS; i++) {
-          if (!this.cleared.has(i)) group.push(i);
+          if (!this.cleared.has(i) && this.matchesHand(notes[i].hand)) group.push(i);
         }
         const pending: number[] = [];
         let lastMatchedMidi = -1;
@@ -254,6 +345,19 @@ class SongPlayer {
           this.emit();
         }
       }
+    }
+
+    // Bucle A-B continuo cuando no estamos congelados esperando una tecla
+    if (
+      this.loopEnabled &&
+      this.hasValidLoop &&
+      this.loopA !== null &&
+      this.loopB !== null &&
+      this.waitingFor.size === 0 &&
+      t >= this.loopB
+    ) {
+      this.seek(this.loopA);
+      return;
     }
 
     // Nunca detener la canción mientras el Modo Aprender espera una tecla.
