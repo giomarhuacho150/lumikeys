@@ -3,11 +3,24 @@ import { audio, LOOK_AHEAD } from '../audio/engine';
 import type { Song, SongNote } from './song';
 
 type Listener = () => void;
-export type LearnHitHandler = (midi: number, streak: number, chordSize: number) => void;
+export type PracticeMilestone = '¡Crack!' | '¡Brutal!' | '¡Imparable!';
+export interface PracticeHitEvent {
+  midi: number;
+  hits: number;
+  combo: number;
+  maxCombo: number;
+  accuracy: number;
+  chordSize: number;
+  timingErrorMs: number;
+  milestone: PracticeMilestone | null;
+}
+export type PracticeHitHandler = (ev: PracticeHitEvent) => void;
 export type HandFilter = 'both' | 'left' | 'right';
 
 /** Ventana (en segundos de canción) para aceptar una pulsación ligeramente anticipada en Modo Aprender. */
 const EARLY_WINDOW = 0.28;
+/** Ventana tolerante (±220 ms) para emparejar notas en modo tocar-encima (no Espera). */
+const PLAY_ALONG_WINDOW = 0.22;
 /** Notas separadas menos de esto se agrupan como un mismo acorde simultáneo. */
 const CHORD_EPS = 0.055;
 /** Separación mínima (s) para activar un bucle A-B válido. */
@@ -16,7 +29,7 @@ const MIN_LOOP_SPAN = 0.25;
 /**
  * Reproductor de archivos .mid sincronizado con Tone.Transport.seconds.
  * Soporta Modo Aprender (espera real en la línea del teclado para teclado PC y piano MIDI USB),
- * filtro de manos (Ambas / Izquierda / Derecha) y bucle A-B opcional.
+ * seguimiento de práctica (hits, racha, racha máxima, precisión), filtro de manos y bucle A-B opcional.
  */
 class SongPlayer {
   song: Song | null = null;
@@ -33,16 +46,20 @@ class SongPlayer {
   /** Teclas exactas que el usuario debe pulsar ahora en Modo Aprender. */
   waitingFor = new Set<number>();
 
-  /** Continuidad de aciertos seguidos en Modo Aprender (para recompensas exclusivas). */
-  streak = 0;
+  /** Seguimiento de práctica activo siempre que hay una canción cargada. */
+  hits = 0;
+  misses = 0;
+  combo = 0;
+  maxCombo = 0;
 
-  /** Notificación exclusiva cuando el usuario acierta en Modo Aprender. */
-  onLearnHit: LearnHitHandler | null = null;
+  /** Notificación cuando el usuario acierta una nota/acorde en Modo Espera o tocando encima. */
+  onPracticeHit: PracticeHitHandler | null = null;
 
   private part: Tone.Part<{ time: number; n: SongNote }> | null = null;
   private listeners = new Set<Listener>();
   private cursor = 0;
   private cleared = new Set<number>();
+  private matchedPlayNotes = new Set<number>();
   private presses = new Map<number, { t: number; used: boolean }>();
   private waitIdx: number[] = [];
   private waitGroupSize = 1;
@@ -53,6 +70,15 @@ class SongPlayer {
 
   get waitMode(): boolean {
     return this.learnMode;
+  }
+
+  get streak(): number {
+    return this.combo;
+  }
+
+  get accuracy(): number {
+    const total = this.hits + this.misses;
+    return total > 0 ? Math.round((this.hits / total) * 100) : 100;
   }
 
   get hasValidLoop(): boolean {
@@ -79,10 +105,86 @@ class SongPlayer {
     this.listeners.forEach((l) => l());
   }
 
+  private resetPracticeStats() {
+    this.hits = 0;
+    this.misses = 0;
+    this.combo = 0;
+    this.maxCombo = 0;
+    this.matchedPlayNotes.clear();
+  }
+
+  private clearPlayMatchesFrom(songTime: number) {
+    const notes = this.song?.notes;
+    if (!notes || this.matchedPlayNotes.size === 0) return;
+    for (const idx of Array.from(this.matchedPlayNotes)) {
+      const n = notes[idx];
+      if (!n || n.time >= songTime - 0.01) {
+        this.matchedPlayNotes.delete(idx);
+      }
+    }
+  }
+
+  private firstPlayableNoteTime(): number {
+    const notes = this.song?.notes;
+    if (!notes) return Infinity;
+    for (let i = 0; i < notes.length; i++) {
+      if (this.matchesHand(notes[i].hand)) return notes[i].time;
+    }
+    return Infinity;
+  }
+
+  private firstIndexAtOrAfter(notes: SongNote[], targetTime: number): number {
+    let lo = 0;
+    let hi = notes.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (notes[mid].time < targetTime) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  private detectMilestone(prevCombo: number, nextCombo: number): PracticeMilestone | null {
+    if (prevCombo < 50 && nextCombo >= 50) return '¡Imparable!';
+    if (prevCombo < 30 && nextCombo >= 30) return '¡Brutal!';
+    if (prevCombo < 15 && nextCombo >= 15) return '¡Crack!';
+    return null;
+  }
+
+  private recordHit(
+    midi: number,
+    chordSize: number,
+    timingErrorSec: number,
+    emitCallout: boolean,
+  ) {
+    const prevCombo = this.combo;
+    this.hits++;
+    this.combo++;
+    if (this.combo > this.maxCombo) this.maxCombo = this.combo;
+    const milestone = this.detectMilestone(prevCombo, this.combo);
+    if (emitCallout || milestone !== null) {
+      this.onPracticeHit?.({
+        midi,
+        hits: this.hits,
+        combo: this.combo,
+        maxCombo: this.maxCombo,
+        accuracy: this.accuracy,
+        chordSize,
+        timingErrorMs: Math.round(Math.abs(timingErrorSec) * 1000),
+        milestone,
+      });
+    }
+  }
+
+  private recordMiss() {
+    this.misses++;
+    this.combo = 0;
+  }
+
   load(song: Song | null) {
     this.stop();
     this.song = song;
-    this.streak = 0;
+    this.resetPracticeStats();
     this.loopA = null;
     this.loopB = null;
     this.loopEnabled = false;
@@ -129,9 +231,15 @@ class SongPlayer {
     this.cursor = i;
   }
 
+  private finishedRun = false;
+
   async play() {
     if (!this.song) return;
     await audio.unlock();
+    if (this.finishedRun) {
+      this.finishedRun = false;
+      this.resetPracticeStats();
+    }
     if (this.loopEnabled && this.hasValidLoop && this.loopA !== null && this.loopB !== null) {
       if (this.time < this.loopA - 0.05 || this.time >= this.loopB - 0.05) {
         this.seek(this.loopA);
@@ -159,15 +267,22 @@ class SongPlayer {
     else void this.play();
   }
 
-  stop() {
+  stop(markFinished = false) {
     this.transport.stop();
     this.transport.seconds = 0;
     this.playing = false;
     this.waitingFor.clear();
     this.waitIdx = [];
+    this.finishedRun = markFinished;
     if (this.song) audio.stopScheduled();
     this.resetWait(0);
     this.emit();
+  }
+
+  restart() {
+    if (!this.song) return;
+    this.finishedRun = false;
+    this.seek(0);
   }
 
   seek(songTime: number) {
@@ -177,7 +292,12 @@ class SongPlayer {
     if (wasPlaying) this.transport.pause();
     audio.stopScheduled();
     this.transport.seconds = target / this.rate;
-    if (target <= 0.01) this.streak = 0;
+    this.finishedRun = false;
+    if (target <= 0.01) {
+      this.resetPracticeStats();
+    } else {
+      this.clearPlayMatchesFrom(target);
+    }
     this.resetWait(target);
     if (wasPlaying) this.transport.start();
     this.emit();
@@ -204,6 +324,7 @@ class SongPlayer {
     if (wasStarted) this.transport.pause();
     audio.stopScheduled();
     this.handFilter = filter;
+    this.clearPlayMatchesFrom(Math.max(0, songTime - PLAY_ALONG_WINDOW));
     this.reschedule(songTime);
     if (wasPlaying) this.transport.start();
     this.emit();
@@ -256,11 +377,12 @@ class SongPlayer {
   setLearnMode(on: boolean) {
     if (this.learnMode === on) return;
     this.learnMode = on;
-    this.streak = 0;
+    this.combo = 0;
     const curTime = this.time;
     if (on) {
       audio.stopScheduled();
     }
+    this.clearPlayMatchesFrom(Math.max(0, curTime - PLAY_ALONG_WINDOW));
     this.resetWait(curTime);
     if (!on && this.playing && this.transport.state !== 'started') {
       this.transport.start();
@@ -274,31 +396,86 @@ class SongPlayer {
 
   /** Registra cada pulsación del usuario (teclado PC, ratón o piano MIDI USB). */
   userPress(midi: number) {
-    if (!this.song || !this.learnMode || !this.playing) return;
+    if (!this.song || !this.playing) return;
     const now = this.time;
-    this.presses.set(midi, { t: now, used: false });
 
-    if (this.waitingFor.has(midi)) {
-      this.waitingFor.delete(midi);
-      for (const i of this.waitIdx) {
-        if (this.song.notes[i].midi === midi) this.cleared.add(i);
-      }
-      this.presses.get(midi)!.used = true;
-      this.streak++;
+    if (this.learnMode) {
+      this.presses.set(midi, { t: now, used: false });
 
-      if (this.waitingFor.size === 0) {
+      if (this.waitingFor.has(midi)) {
+        this.waitingFor.delete(midi);
+        for (const i of this.waitIdx) {
+          if (this.song.notes[i].midi === midi) this.cleared.add(i);
+        }
+        this.presses.get(midi)!.used = true;
+        const chordComplete = this.waitingFor.size === 0;
         const groupSize = this.waitGroupSize;
-        this.waitIdx = [];
-        this.onLearnHit?.(midi, this.streak, groupSize);
-        if (this.playing) {
+        if (chordComplete) {
+          this.waitIdx = [];
+        }
+        this.recordHit(midi, groupSize, 0, chordComplete);
+
+        if (chordComplete && this.playing) {
           void audio.unlock();
           if (this.transport.state !== 'started') this.transport.start();
         }
+        this.emit();
+      } else if (this.waitingFor.size > 0) {
+        // Tecla distinta mientras se espera un objetivo: reinicia racha suavemente sin romper la pausa
+        this.recordMiss();
+        this.emit();
+      } else {
+        // Pulsación anticipada mientras corre el reloj en Modo Espera: no penalizar si coincide con una nota próxima
+        const notes = this.song.notes;
+        let matchesSoon = false;
+        const start = this.firstIndexAtOrAfter(notes, now - 0.05);
+        for (let i = start; i < notes.length && notes[i].time <= now + EARLY_WINDOW + 0.08; i++) {
+          if (!this.cleared.has(i) && this.matchesHand(notes[i].hand) && notes[i].midi === midi) {
+            matchesSoon = true;
+            break;
+          }
+        }
+        if (!matchesSoon && (this.hits > 0 || now >= this.firstPlayableNoteTime() - EARLY_WINDOW)) {
+          this.recordMiss();
+          this.emit();
+        }
       }
+      return;
+    }
+
+    // Modo tocar-encima (no Espera): empareja pulsaciones dentro de ±220 ms (cada nota a lo sumo una vez)
+    const notes = this.song.notes;
+    const win = PLAY_ALONG_WINDOW * Math.max(1, this.rate);
+    const startIdx = this.firstIndexAtOrAfter(notes, now - win);
+    let bestIdx = -1;
+    let bestErr = Infinity;
+
+    for (let i = startIdx; i < notes.length && notes[i].time <= now + win; i++) {
+      if (this.matchedPlayNotes.has(i)) continue;
+      const n = notes[i];
+      if (n.midi !== midi || !this.matchesHand(n.hand)) continue;
+      const err = Math.abs(n.time - now);
+      if (err <= win && err < bestErr) {
+        bestErr = err;
+        bestIdx = i;
+      }
+    }
+
+    if (bestIdx >= 0) {
+      this.matchedPlayNotes.add(bestIdx);
+      const hitTime = notes[bestIdx].time;
+      let chordSize = 1;
+      for (let j = bestIdx - 1; j >= 0 && hitTime - notes[j].time <= CHORD_EPS; j--) {
+        if (this.matchesHand(notes[j].hand)) chordSize++;
+      }
+      for (let j = bestIdx + 1; j < notes.length && notes[j].time - hitTime <= CHORD_EPS; j++) {
+        if (this.matchesHand(notes[j].hand)) chordSize++;
+      }
+      this.recordHit(midi, chordSize, hitTime - now, true);
       this.emit();
-    } else if (this.waitingFor.size > 0) {
-      // Tecla distinta mientras se espera un objetivo: reinicia la racha de continuidad
-      this.streak = 0;
+    } else if (this.hits > 0 || now >= this.firstPlayableNoteTime() - win) {
+      this.recordMiss();
+      this.emit();
     }
   }
 
@@ -320,17 +497,20 @@ class SongPlayer {
           if (!this.cleared.has(i) && this.matchesHand(notes[i].hand)) group.push(i);
         }
         const pending: number[] = [];
-        let lastMatchedMidi = -1;
+        const matched: { midi: number; err: number }[] = [];
         for (const i of group) {
           const p = this.presses.get(notes[i].midi);
           if (p && !p.used && p.t >= notes[i].time - EARLY_WINDOW) {
             p.used = true;
             this.cleared.add(i);
-            this.streak++;
-            lastMatchedMidi = notes[i].midi;
+            matched.push({ midi: notes[i].midi, err: notes[i].time - p.t });
           } else {
             pending.push(i);
           }
+        }
+        for (let mIdx = 0; mIdx < matched.length; mIdx++) {
+          const isFinal = mIdx === matched.length - 1 && pending.length === 0;
+          this.recordHit(matched[mIdx].midi, group.length, matched[mIdx].err, isFinal);
         }
         if (pending.length) {
           // Congela por completo el reloj de la canción en el instante exacto del acorde.
@@ -340,8 +520,7 @@ class SongPlayer {
           this.waitGroupSize = group.length;
           this.waitingFor = new Set(pending.map((i) => notes[i].midi));
           this.emit();
-        } else if (lastMatchedMidi >= 0) {
-          this.onLearnHit?.(lastMatchedMidi, this.streak, group.length);
+        } else if (matched.length > 0) {
           this.emit();
         }
       }
@@ -362,7 +541,7 @@ class SongPlayer {
 
     // Nunca detener la canción mientras el Modo Aprender espera una tecla.
     if (this.waitingFor.size === 0 && this.time >= song.duration + 0.35) {
-      this.stop();
+      this.stop(true);
     }
   }
 }

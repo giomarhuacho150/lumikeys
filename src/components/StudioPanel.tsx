@@ -85,6 +85,8 @@ interface Props {
     onView: (view: CameraView) => void;
     labelMode: KeyLabelMode;
     onLabelMode: (mode: KeyLabelMode) => void;
+    showCombo: boolean;
+    onToggleCombo: () => void;
     song: Song | null;
     rate: number;
     handFilter: HandFilter;
@@ -169,6 +171,8 @@ export function StudioPanel({
     onView,
     labelMode,
     onLabelMode,
+    showCombo,
+    onToggleCombo,
     song,
     rate,
     handFilter,
@@ -587,6 +591,20 @@ export function StudioPanel({
                                     </button>
                                 </div>
                             </Field>
+
+                            <div className="flex items-center justify-between pt-0.5">
+                                <span className="text-[11px] font-medium text-[var(--klem-ink-soft)]">Racha</span>
+                                <button
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={showCombo}
+                                    aria-label="Racha"
+                                    onClick={onToggleCombo}
+                                    className="klem-switch"
+                                >
+                                    <span className="klem-switch-thumb" />
+                                </button>
+                            </div>
                         </div>
                     </div>
                 )}

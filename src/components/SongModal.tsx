@@ -1,5 +1,5 @@
 import { useEffect, useState, type DragEvent } from "react";
-import { DEMO_SPECS } from "../player/demos";
+import { BUILTIN_DEMO_ITEMS, loadDemoCatalog, type DemoCatalogItem } from "../player/demos";
 import type { Song } from "../player/song";
 import { countVirtualPianoNotes } from "../player/virtualPiano";
 import type { AdaptivePalette } from "../visual/themes";
@@ -35,8 +35,19 @@ export function SongModal({
     onSubmitVirtualPiano,
 }: Props) {
     const [tab, setTab] = useState<SongModalTab>("demos");
+    const [demos, setDemos] = useState<readonly DemoCatalogItem[]>(BUILTIN_DEMO_ITEMS);
     const [vpText, setVpText] = useState("");
     const [dropHover, setDropHover] = useState(false);
+
+    useEffect(() => {
+        let cancelled = false;
+        void loadDemoCatalog().then(items => {
+            if (!cancelled) setDemos(items);
+        });
+        return () => {
+            cancelled = true;
+        };
+    }, []);
 
     useEffect(() => {
         if (!open) return;
@@ -123,10 +134,10 @@ export function SongModal({
                     </button>
                 </div>
 
-                {/* Tab 1: Built-in Demos (clicking any row starts immediately using Modo Espera toggle) */}
+                {/* Tab 1: Real .mid demos from public/demos/manifest.json + built-in fallback */}
                 {tab === "demos" && (
-                    <div className="space-y-1 p-2.5">
-                        {DEMO_SPECS.map(d => {
+                    <div className="studio-scroll max-h-[54dvh] space-y-1 overflow-y-auto p-2.5">
+                        {demos.map(d => {
                             const isCurrent = activeSong?.id === d.id;
                             return (
                                 <button
@@ -145,12 +156,19 @@ export function SongModal({
                                         <span className={`klem-circle-btn !h-7 !w-7 ${isCurrent ? "is-active" : ""}`}>
                                             <PlayIcon width={10.5} height={10.5} />
                                         </span>
-                                        <span className="truncate text-[12.5px] font-medium text-[var(--klem-ink)]">
-                                            {d.title}
+                                        <span className="flex min-w-0 flex-col">
+                                            <span className="truncate text-[12.5px] font-medium text-[var(--klem-ink)]">
+                                                {d.title}
+                                            </span>
+                                            {d.composer && (
+                                                <span className="truncate text-[10.5px] text-[var(--klem-ink-muted)]">
+                                                    {d.composer}
+                                                </span>
+                                            )}
                                         </span>
                                     </span>
                                     <span className="shrink-0 font-mono text-[10.5px] text-[var(--klem-ink-muted)]">
-                                        {d.meta.split("·").pop()?.trim()}
+                                        {d.badge}
                                     </span>
                                 </button>
                             );

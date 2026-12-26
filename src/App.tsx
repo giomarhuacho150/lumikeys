@@ -19,7 +19,7 @@ import {
     type KeyMapMode,
 } from "./lib/keymap";
 import { computeLayout, noteName } from "./lib/notes";
-import { getDemoSong } from "./player/demos";
+import { loadDemoSong } from "./player/demos";
 import { player } from "./player/player";
 import { parseMidiFile, type Song } from "./player/song";
 import { parseVirtualPiano } from "./player/virtualPiano";
@@ -48,8 +48,9 @@ function usePersisted<T extends string | number | boolean>(
     initial: T,
     valid: (v: unknown) => v is T,
     migrate?: (v: unknown) => unknown,
+    persistOnChangeOnly = false,
 ) {
-    const [v, setV] = useState<T>(() => {
+    const [v, setVState] = useState<T>(() => {
         try {
             const raw = localStorage.getItem(`lumikeys:${key}`);
             if (raw !== null) {
@@ -62,7 +63,15 @@ function usePersisted<T extends string | number | boolean>(
         }
         return initial;
     });
+    const dirtyRef = useRef(!persistOnChangeOnly);
+
+    const setV = useCallback((next: T | ((prev: T) => T)) => {
+        dirtyRef.current = true;
+        setVState(next);
+    }, []);
+
     useEffect(() => {
+        if (!dirtyRef.current) return;
         try {
             localStorage.setItem(`lumikeys:${key}`, JSON.stringify(v));
         } catch {
@@ -71,6 +80,8 @@ function usePersisted<T extends string | number | boolean>(
     }, [key, v]);
     return [v, setV] as const;
 }
+
+const isBool = (v: unknown): v is boolean => typeof v === "boolean";
 
 const isView = (v: unknown): v is CameraView => (VIEW_ORDER as readonly unknown[]).includes(v);
 const isLabelMode = (v: unknown): v is KeyLabelMode => (KEY_LABEL_ORDER as readonly unknown[]).includes(v);
@@ -103,11 +114,12 @@ export default function App() {
     const [customLoaded, setCustomLoaded] = useState(false);
     const [palette, setPalette] = useState<AdaptivePalette>(() => WALLPAPER_PRESETS["dusk-window"].fallbackPalette);
 
-    const [keyboardRange, setKeyboardRange] = usePersisted<KeyboardRange>("keyRange", 61, isRange);
+    const [keyboardRange, setKeyboardRange] = usePersisted<KeyboardRange>("keyRange", 61, isRange, undefined, true);
     const [keyMapMode, setKeyMapMode] = usePersisted<KeyMapMode>("keyMapMode", "max", isKeyMapMode);
     const [baseOctave, setBaseOctave] = usePersisted<number>("baseOctave", 3, isOctave);
     const [labelMode, setLabelMode] = usePersisted<KeyLabelMode>("labelMode", "pc", isLabelMode);
     const [view, setView] = usePersisted<CameraView>("view3d", "studio", isView, migrateView);
+    const [showCombo, setShowCombo] = usePersisted<boolean>("showCombo", true, isBool);
     const [pcLabels, setPcLabels] = useState<Record<string, string>>(() => fallbackLabels());
     const [dragging, setDragging] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -242,6 +254,7 @@ export default function App() {
     useEffect(() => scene?.setLayout(layout), [scene, layout]);
     useEffect(() => scene?.setView(view), [scene, view]);
     useEffect(() => scene?.setHudReservedPx(zen ? 8 : 62), [scene, zen]);
+    useEffect(() => scene?.setComboFeedbackEnabled(showCombo), [scene, showCombo]);
     useEffect(() => {
         if (!scene) return;
         scene.setLabels(keyLabels);
@@ -261,14 +274,19 @@ export default function App() {
 
     const handleSelectDemo = useCallback(
         async (demoId: string, withWait: boolean) => {
-            const s = getDemoSong(demoId);
-            loadSong(s);
-            player.setLearnMode(withWait);
-            setError(null);
-            await audio.unlock();
-            await player.play();
+            try {
+                const s = await loadDemoSong(demoId);
+                loadSong(s);
+                player.setLearnMode(withWait);
+                setError(null);
+                await audio.unlock();
+                await player.play();
+            } catch (e) {
+                console.error(e);
+                showError("No se pudo cargar la demo .mid.");
+            }
         },
-        [loadSong],
+        [loadSong, showError],
     );
 
     const handleMidiFile = useCallback(
@@ -426,6 +444,11 @@ export default function App() {
                 loopA={player.loopA}
                 loopB={player.loopB}
                 loopEnabled={player.loopEnabled}
+                showCombo={showCombo}
+                hits={player.hits}
+                combo={player.combo}
+                maxCombo={player.maxCombo}
+                accuracy={player.accuracy}
                 scene={scene}
                 onCloseSong={() => {
                     player.setLearnMode(false);
@@ -464,6 +487,8 @@ export default function App() {
                 onView={setView}
                 labelMode={labelMode}
                 onLabelMode={setLabelMode}
+                showCombo={showCombo}
+                onToggleCombo={() => setShowCombo(v => !v)}
                 song={player.song}
                 rate={player.rate}
                 handFilter={player.handFilter}

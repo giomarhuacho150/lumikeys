@@ -5,7 +5,7 @@ import { audio } from "../audio/engine";
 import { notes as noteBus } from "../input/noteBus";
 import type { KeyLabelMode } from "../lib/keymap";
 import { noteName, type KeyboardLayout } from "../lib/notes";
-import { player } from "../player/player";
+import { player, type PracticeHitEvent } from "../player/player";
 import type { Song, SongNote } from "../player/song";
 import { OpticalParticles } from "./OpticalParticles";
 import {
@@ -34,10 +34,12 @@ const WHITE_L = 6.18;
 const WHITE_H = 0.86;
 const BLACK_W = 0.54;
 const BLACK_L = 3.96;
-const BLACK_H = 0.64;
-const BLACK_Y = WHITE_H - 0.12;
-const PRESS_ANGLE_WHITE = 0.084;
-const PRESS_ANGLE_BLACK = 0.090;
+const BLACK_H = 0.66;
+const BLACK_Y = WHITE_H - 0.11;
+const PRESS_ANGLE_WHITE = 0.094;
+const PRESS_ANGLE_BLACK = 0.098;
+const PRESS_SINK_WHITE = 0.052;
+const PRESS_SINK_BLACK = 0.062;
 
 // Clean edge-to-edge keyboard with slim top contact strip (no bulky cabinet)
 const DECK_Y = 0.94;
@@ -50,6 +52,7 @@ const FREE_RISE_SEC = 3.0;
 
 const MAX_NOTES = 640;
 const MAX_GLOWS = 88;
+const MAX_SIDE_SHADOWS = 104;
 const LIGHT_POOL = 6;
 const ACTIVITY_TEX_WIDTH = 128;
 
@@ -58,21 +61,24 @@ const LABEL_CANVAS_SIZE = 2048;
 
 const RELEASE_FADE_SEC = 0.26;
 const SUSTAIN_DECAY_SEC = 1.5;
-const REWARD_COOLDOWN_SEC = 3.8;
-const REWARD_WORDS = ["¡Bien!", "¡Preciso!", "¡Perfecto!"] as const;
+const MICRO_CALLOUT_COOLDOWN_SEC = 2.4;
+const MILESTONE_HOLD_COOLDOWN_SEC = 1.85;
+const MICRO_CALLOUT_WORDS = ["Bien", "Fino", "Perfecto"] as const;
 
 const VIEW_SPECS: Record<CameraView, { elev: number; fov: number }> = {
-    studio: { elev: 31.5, fov: 33.5 },
+    studio: { elev: 26.8, fov: 33.5 },
     cinematic: { elev: 18.5, fov: 35.5 },
-    top: { elev: 74.0, fov: 32.0 },
+    top: { elev: 57.5, fov: 32.0 },
 };
 const FOV = 33.5;
 
-// Satin ivory & chamfered ebony palette (zero per-frame allocations)
-const WHITE_IVORY_BASE = new THREE.Color(0xf3efe8);
-const WHITE_IVORY_SHADOW = new THREE.Color(0xc7bfb2);
-const BLACK_EBONY_BASE = new THREE.Color(0x11141b);
-const BLACK_EBONY_PRESSED = new THREE.Color(0x090b10);
+// Tactile satin ivory & chamfered satin-ebony palette (zero per-frame allocations)
+const WHITE_IVORY_BASE = new THREE.Color(0xf6f2ea);
+const WHITE_IVORY_SHADOW = new THREE.Color(0xb8afa2);
+const BLACK_EBONY_BASE = new THREE.Color(0x1b202b);
+const BLACK_EBONY_PRESSED = new THREE.Color(0x0a0d13);
+const BLACK_LABEL_IDLE = new THREE.Color(0xb6c2d4);
+const BLACK_LABEL_BRIGHT = new THREE.Color(0xffffff);
 const KEY_TINT_LIFT = new THREE.Color(0xffffff);
 
 interface Key3D {
@@ -82,10 +88,14 @@ interface Key3D {
     xNorm: number;
     length: number;
     pressAngle: number;
+    restShade: number;
+    hasLeftBlack: boolean;
+    hasRightBlack: boolean;
     group: THREE.Group;
     mesh: THREE.Mesh;
-    mat: THREE.MeshStandardMaterial;
+    mat: THREE.MeshPhysicalMaterial;
     label: THREE.Mesh | null;
+    labelMat: THREE.MeshBasicMaterial | null;
     angle: number;
     vel: number;
     level: number;
@@ -127,6 +137,7 @@ interface RewardToast {
     x: number;
     age: number;
     duration: number;
+    milestone: boolean;
 }
 
 interface CamParams {
@@ -172,6 +183,277 @@ function makeGroundShadowTexture(): THREE.CanvasTexture {
     const t = new THREE.CanvasTexture(c);
     t.colorSpace = THREE.SRGBColorSpace;
     return t;
+}
+
+/** Deterministic PRNG for organic ivory & satin-ebony micro-grain (zero reload jitter). */
+function mulberry32(seed: number) {
+    let a = seed >>> 0;
+    return () => {
+        a = (a + 0x6d2b79f5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+}
+
+/**
+ * Generates a high-res procedural satin-ivory albedo texture per white-key cutout shape:
+ *  - Subtle longitudinal ivory micro-grain & warm front-to-back tonal depth
+ *  - Soft rear contact occlusion under the crimson felt strip
+ *  - Subtle recessed gap bevel darkening along left & right edges
+ *  - Realistic soft contact & directional studio cast shadows from adjacent black keys
+ */
+function makeWhiteKeyAlbedoTexture(cutL: number, cutR: number, anisotropy: number): THREE.CanvasTexture {
+    const W = 192;
+    const H = 512;
+    const [c, ctx] = makeCanvas(W, H);
+
+    // Base warm-neutral ivory luminance gradient (slightly cooler/shaded at rear, bright creamy ivory at front lip)
+    const baseGrad = ctx.createLinearGradient(0, 0, 0, H);
+    baseGrad.addColorStop(0.0, "#e6e0d7");
+    baseGrad.addColorStop(0.14, "#f4f0e9");
+    baseGrad.addColorStop(0.76, "#fcfaf6");
+    baseGrad.addColorStop(0.95, "#ffffff");
+    baseGrad.addColorStop(1.0, "#f5f1ea");
+    ctx.fillStyle = baseGrad;
+    ctx.fillRect(0, 0, W, H);
+
+    // Delicate organic ivory micro-grain (longitudinal brushed striations)
+    const rand = mulberry32(Math.round((cutL + 2) * 1000) * 31 + Math.round((cutR + 2) * 1000));
+    for (let i = 0; i < 96; i++) {
+        const gx = rand() * W;
+        const gw = 0.8 + rand() * 2.4;
+        const warm = rand() > 0.45;
+        ctx.fillStyle = warm
+            ? `rgba(176, 162, 142, ${(0.014 + rand() * 0.022).toFixed(3)})`
+            : `rgba(255, 255, 255, ${(0.018 + rand() * 0.028).toFixed(3)})`;
+        ctx.fillRect(gx, 0, gw, H);
+    }
+
+    // Soft contact occlusion tucked under the rear crimson felt strip
+    const feltH = Math.round((0.58 / WHITE_L) * H);
+    const feltGrad = ctx.createLinearGradient(0, 0, 0, feltH);
+    feltGrad.addColorStop(0.0, "rgba(18, 12, 16, 0.38)");
+    feltGrad.addColorStop(0.45, "rgba(20, 15, 19, 0.14)");
+    feltGrad.addColorStop(1.0, "rgba(20, 15, 19, 0)");
+    ctx.fillStyle = feltGrad;
+    ctx.fillRect(0, 0, W, feltH);
+
+    // Subtle left & right bevel darkening to accentuate crisp dark gaps between adjacent white keys
+    const edgeW = 12;
+    const leftEdge = ctx.createLinearGradient(0, 0, edgeW, 0);
+    leftEdge.addColorStop(0, "rgba(12, 14, 22, 0.22)");
+    leftEdge.addColorStop(0.55, "rgba(12, 14, 22, 0.06)");
+    leftEdge.addColorStop(1, "rgba(12, 14, 22, 0)");
+    ctx.fillStyle = leftEdge;
+    ctx.fillRect(0, 0, edgeW, H);
+
+    const rightEdge = ctx.createLinearGradient(W, 0, W - edgeW, 0);
+    rightEdge.addColorStop(0, "rgba(12, 14, 22, 0.22)");
+    rightEdge.addColorStop(0.55, "rgba(12, 14, 22, 0.06)");
+    rightEdge.addColorStop(1, "rgba(12, 14, 22, 0)");
+    ctx.fillStyle = rightEdge;
+    ctx.fillRect(W - edgeW, 0, edgeW, H);
+
+    // Realistic soft contact & directional studio cast shadows from adjacent black keys
+    // (Overhead studio key light sits slightly left-rear-top, throwing a gentle shadow rightward & forward)
+    const half = WHITE_W * 0.5;
+    const hasLeftBlack = cutL > -half + 0.04;
+    const hasRightBlack = cutR < half - 0.04;
+    const blackEndY = (BLACK_L / WHITE_L) * H;
+
+    if (hasLeftBlack) {
+        const cutX = Math.max(0, Math.min(W, ((cutL + half) / WHITE_W) * W));
+
+        // 1. Directional soft studio penumbra cast rightward and slightly past the black key front nose
+        const castW = W * 0.44;
+        const castYEnd = blackEndY + H * 0.058;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(cutX - 4, 0, castW + 12, castYEnd);
+        ctx.clip();
+        const castGrad = ctx.createLinearGradient(cutX, 0, cutX + castW, 0);
+        castGrad.addColorStop(0.0, "rgba(14, 16, 26, 0.23)");
+        castGrad.addColorStop(0.34, "rgba(15, 18, 28, 0.13)");
+        castGrad.addColorStop(0.70, "rgba(16, 19, 30, 0.045)");
+        castGrad.addColorStop(1.0, "rgba(16, 19, 30, 0)");
+        ctx.fillStyle = castGrad;
+        ctx.fillRect(cutX - 4, 0, castW + 6, blackEndY + 4);
+
+        // Soft rounded shadow tongue wrapping slightly past the front tip of the left black key
+        const tipGrad = ctx.createRadialGradient(
+            cutX + castW * 0.14,
+            blackEndY - 4,
+            4,
+            cutX + castW * 0.16,
+            blackEndY + 8,
+            castW * 0.88,
+        );
+        tipGrad.addColorStop(0.0, "rgba(14, 16, 26, 0.20)");
+        tipGrad.addColorStop(0.45, "rgba(15, 18, 28, 0.08)");
+        tipGrad.addColorStop(1.0, "rgba(15, 18, 28, 0)");
+        ctx.fillStyle = tipGrad;
+        ctx.fillRect(cutX - 4, blackEndY - 26, castW + 12, H * 0.095);
+        ctx.restore();
+
+        // 2. Tight velvety dark contact AO directly hugging the left black-key base skirt
+        const aoW = W * 0.15;
+        const aoGrad = ctx.createLinearGradient(cutX, 0, cutX + aoW, 0);
+        aoGrad.addColorStop(0.0, "rgba(8, 10, 18, 0.30)");
+        aoGrad.addColorStop(0.45, "rgba(10, 12, 20, 0.10)");
+        aoGrad.addColorStop(1.0, "rgba(10, 12, 20, 0)");
+        ctx.fillStyle = aoGrad;
+        ctx.fillRect(cutX - 2, 0, aoW + 2, blackEndY + 6);
+    }
+
+    if (hasRightBlack) {
+        const cutX = Math.max(0, Math.min(W, ((cutR + half) / WHITE_W) * W));
+
+        // 1. Soft ambient bounce-occlusion shadow along the right black-key skirt
+        const penW = W * 0.25;
+        const penGrad = ctx.createLinearGradient(cutX, 0, cutX - penW, 0);
+        penGrad.addColorStop(0.0, "rgba(12, 14, 24, 0.19)");
+        penGrad.addColorStop(0.45, "rgba(14, 17, 26, 0.07)");
+        penGrad.addColorStop(1.0, "rgba(14, 17, 26, 0)");
+        ctx.fillStyle = penGrad;
+        ctx.fillRect(cutX - penW, 0, penW + 4, blackEndY + 4);
+
+        // Soft corner feathering around front tip of right black key
+        const tipGrad = ctx.createRadialGradient(
+            cutX - penW * 0.08,
+            blackEndY - 2,
+            2,
+            cutX - penW * 0.08,
+            blackEndY + 5,
+            penW * 0.85,
+        );
+        tipGrad.addColorStop(0.0, "rgba(12, 14, 24, 0.15)");
+        tipGrad.addColorStop(0.5, "rgba(14, 17, 26, 0.05)");
+        tipGrad.addColorStop(1.0, "rgba(14, 17, 26, 0)");
+        ctx.fillStyle = tipGrad;
+        ctx.fillRect(cutX - penW, blackEndY - 18, penW + 6, H * 0.075);
+
+        // 2. Tight contact AO along right cutout edge
+        const aoW = W * 0.13;
+        const aoGrad = ctx.createLinearGradient(cutX, 0, cutX - aoW, 0);
+        aoGrad.addColorStop(0.0, "rgba(8, 10, 18, 0.26)");
+        aoGrad.addColorStop(0.5, "rgba(10, 12, 20, 0.08)");
+        aoGrad.addColorStop(1.0, "rgba(10, 12, 20, 0)");
+        ctx.fillStyle = aoGrad;
+        ctx.fillRect(cutX - aoW, 0, aoW + 2, blackEndY + 4);
+    }
+
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = anisotropy;
+    tex.needsUpdate = true;
+    return tex;
+}
+
+/** Shared subtle satin-ivory roughness map (fine grain + smoother glossy front lip bevel). */
+function makeWhiteRoughnessTexture(): THREE.CanvasTexture {
+    const W = 128;
+    const H = 256;
+    const [c, ctx] = makeCanvas(W, H);
+    ctx.fillStyle = "rgb(72, 72, 72)"; // ~0.28 satin ivory
+    ctx.fillRect(0, 0, W, H);
+
+    const rand = mulberry32(4217);
+    for (let i = 0; i < 84; i++) {
+        const v = Math.round(58 + rand() * 28);
+        ctx.fillStyle = `rgb(${v}, ${v}, ${v})`;
+        ctx.fillRect(rand() * W, 0, 1 + rand() * 2.2, H);
+    }
+
+    // Smoother polished front overhanging lip for crisp warm studio highlight
+    const lipGrad = ctx.createLinearGradient(0, H * 0.88, 0, H);
+    lipGrad.addColorStop(0, "rgba(44, 44, 44, 0)");
+    lipGrad.addColorStop(1, "rgba(44, 44, 44, 0.85)");
+    ctx.fillStyle = lipGrad;
+    ctx.fillRect(0, H * 0.88, W, H * 0.12);
+
+    const tex = new THREE.CanvasTexture(c);
+    tex.needsUpdate = true;
+    return tex;
+}
+
+/** Shared satin-ebony roughness map: velvety matte-satin crown + glossier micro-bevel edges. */
+function makeBlackRoughnessTexture(): THREE.CanvasTexture {
+    const W = 128;
+    const H = 256;
+    const [c, ctx] = makeCanvas(W, H);
+    ctx.fillStyle = "rgb(94, 94, 94)"; // ~0.37 velvety satin ebony crown
+    ctx.fillRect(0, 0, W, H);
+
+    const rand = mulberry32(8831);
+    for (let i = 0; i < 72; i++) {
+        const v = Math.round(80 + rand() * 28);
+        ctx.fillStyle = `rgb(${v}, ${v}, ${v})`;
+        ctx.fillRect(rand() * W, 0, 0.8 + rand() * 1.8, H);
+    }
+
+    // Glossier chamfered left/right & front bevel zones (~0.15 roughness) for crisp specular sheen
+    const bevelW = Math.round(W * 0.22);
+    const lGrad = ctx.createLinearGradient(0, 0, bevelW, 0);
+    lGrad.addColorStop(0, "rgb(36, 36, 36)");
+    lGrad.addColorStop(1, "rgba(36, 36, 36, 0)");
+    ctx.fillStyle = lGrad;
+    ctx.fillRect(0, 0, bevelW, H);
+
+    const rGrad = ctx.createLinearGradient(W, 0, W - bevelW, 0);
+    rGrad.addColorStop(0, "rgb(36, 36, 36)");
+    rGrad.addColorStop(1, "rgba(36, 36, 36, 0)");
+    ctx.fillStyle = rGrad;
+    ctx.fillRect(W - bevelW, 0, bevelW, H);
+
+    const fGrad = ctx.createLinearGradient(0, H, 0, H * 0.82);
+    fGrad.addColorStop(0, "rgb(38, 38, 38)");
+    fGrad.addColorStop(1, "rgba(38, 38, 38, 0)");
+    ctx.fillStyle = fGrad;
+    ctx.fillRect(0, H * 0.82, W, H * 0.18);
+
+    const tex = new THREE.CanvasTexture(c);
+    tex.needsUpdate = true;
+    return tex;
+}
+
+/** Instanced recessed sidewall shadow shader for depressed white keys next to standing neighbors. */
+function createSideShadowMaterial(): THREE.ShaderMaterial {
+    return new THREE.ShaderMaterial({
+        vertexShader: /* glsl */ `
+            attribute float aAlpha;
+            attribute float aFlip;
+            varying vec2 vUv;
+            varying float vAlpha;
+            varying float vFlip;
+            void main() {
+                vUv = uv;
+                vAlpha = aAlpha;
+                vFlip = aFlip;
+                gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0);
+            }
+        `,
+        fragmentShader: /* glsl */ `
+            varying vec2 vUv;
+            varying float vAlpha;
+            varying float vFlip;
+            void main() {
+                if (vAlpha <= 0.004) discard;
+                float u = mix(vUv.x, 1.0 - vUv.x, vFlip);
+                float edgeGrad = pow(1.0 - clamp(u, 0.0, 1.0), 1.9);
+                float endFade = smoothstep(0.0, 0.08, vUv.y) * smoothstep(1.0, 0.92, vUv.y);
+                float a = edgeGrad * endFade * vAlpha;
+                if (a <= 0.003) discard;
+                gl_FragColor = vec4(0.03, 0.04, 0.07, clamp(a, 0.0, 0.68));
+            }
+        `,
+        transparent: true,
+        depthWrite: false,
+        depthTest: true,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+    });
 }
 
 function disposeObjectTree(root: THREE.Object3D, preserveMats?: Set<THREE.Material>) {
@@ -251,10 +533,21 @@ export class Piano3DScene {
 
     // Adaptive keyboard lighting rig
     private hemiLight!: THREE.HemisphereLight;
+    private studioSpot!: THREE.SpotLight;
+    private studioSpotTarget = new THREE.Object3D();
     private keyLight!: THREE.DirectionalLight;
     private lipLight!: THREE.DirectionalLight;
     private rimLightL!: THREE.DirectionalLight;
     private rimLightR!: THREE.DirectionalLight;
+
+    // Shared procedural ivory / satin-ebony textures & pressed-key recessed sidewall shadow pool
+    private whiteTexCache = new Map<string, THREE.CanvasTexture>();
+    private whiteRoughTex: THREE.CanvasTexture;
+    private blackRoughTex: THREE.CanvasTexture;
+    private sideShadowMesh!: THREE.InstancedMesh;
+    private sideShadowMat!: THREE.ShaderMaterial;
+    private sideShadowAlphaAttr!: THREE.InstancedBufferAttribute;
+    private sideShadowFlipAttr!: THREE.InstancedBufferAttribute;
 
     private chassisGroup = new THREE.Group();
     private keysGroup = new THREE.Group();
@@ -271,6 +564,8 @@ export class Piano3DScene {
     private labelVisible = true;
     private currentLabels = new Map<number, string>();
     private pcLabels = new Map<number, string>();
+    private shiftHeld = false;
+    private shiftLevel = 0;
 
     private noteBarMesh!: THREE.InstancedMesh;
     private noteBarMat!: THREE.ShaderMaterial;
@@ -288,11 +583,13 @@ export class Piano3DScene {
     private particles: OpticalParticles;
     private lights: THREE.PointLight[] = [];
 
-    // Pre-allocated falling note label pool for razor-sharp 2D native-DPR overlay
+    // Pre-allocated falling note label pool & practice callout pool for razor-sharp 2D native-DPR overlay
     private fallingLabels: FallingNoteLabel[] = [];
     private fallingLabelCount = 0;
     private rewards: RewardToast[] = [];
+    private comboFeedbackEnabled = true;
     private lastRewardAt = -999;
+    private lastMilestoneAt = -999;
     private lastRewardWord = "";
 
     private freeBars: FreeBar[] = [];
@@ -338,6 +635,10 @@ export class Piano3DScene {
     private tmpC2 = new THREE.Color();
     private tmpCore = new THREE.Color();
     private tmpKeyTint = new THREE.Color();
+    private tmpRestColor = new THREE.Color();
+    private tmpKeyQuat = new THREE.Quaternion();
+    private tmpSideQuat = new THREE.Quaternion();
+    private tmpXAxis = new THREE.Vector3(1, 0, 0);
     private ndc = new THREE.Vector2();
     private lightOrder: Key3D[] = [];
     private spillR = new Float32Array(128);
@@ -371,7 +672,15 @@ export class Piano3DScene {
             this.fallingLabels.push({ midi: 0, x: 0, sLow: 0, len: 0, width: 0, fade: 0, active: false });
         }
         for (let i = 0; i < 3; i++) {
-            this.rewards.push({ active: false, text: "", color: "#ffffff", x: 0, age: 0, duration: 1 });
+            this.rewards.push({
+                active: false,
+                text: "",
+                color: "#ffffff",
+                x: 0,
+                age: 0,
+                duration: 1,
+                milestone: false,
+            });
         }
 
         // Native MSAA WebGL renderer — zero UnrealBloomPass, locked 60 FPS
@@ -417,7 +726,11 @@ export class Piano3DScene {
             }
         });
         this.scene.environment = this.envTex;
-        this.scene.environmentIntensity = 0.36;
+        this.scene.environmentIntensity = 0.44;
+
+        // Shared procedural roughness maps for satin ivory & chamfered satin-ebony keys
+        this.whiteRoughTex = makeWhiteRoughnessTexture();
+        this.blackRoughTex = makeBlackRoughnessTexture();
 
         // 1D active-key color map for soft warm rising light columns on the blurred wallpaper
         this.activityTex = new THREE.DataTexture(
@@ -516,35 +829,61 @@ export class Piano3DScene {
         window.addEventListener("pointermove", this.onPointerMove);
         window.addEventListener("pointerup", this.onPointerUp);
         window.addEventListener("pointercancel", this.onPointerUp);
+        window.addEventListener("keydown", this.onShiftKey);
+        window.addEventListener("keyup", this.onShiftKey);
+        window.addEventListener("blur", this.onWindowBlur);
 
         this.unsubNotes = noteBus.on((midi, on, vel) => this.onUserNote(midi, on, vel));
-        player.onLearnHit = (midi, streak, chordSize) => this.handleLearnHit(midi, streak, chordSize);
+        player.onPracticeHit = ev => this.handlePracticeHit(ev);
 
         this.raf = requestAnimationFrame(this.frame);
     }
+
+    private onShiftKey = (e: KeyboardEvent) => {
+        if (e.key === "Shift") {
+            this.shiftHeld = e.type === "keydown";
+        } else {
+            this.shiftHeld = e.shiftKey;
+        }
+    };
+
+    private onWindowBlur = () => {
+        this.shiftHeld = false;
+    };
 
     // =========================================================================
     // ADAPTIVE KEYBOARD LIGHTING & CLEAN EDGE-TO-EDGE CHASSIS (NO CABINET)
     // =========================================================================
 
     private buildLights() {
-        this.hemiLight = new THREE.HemisphereLight(0xdce2ec, 0x0a0c12, 0.56);
+        this.hemiLight = new THREE.HemisphereLight(0xf0eae0, 0x090b10, 0.46);
         this.scene.add(this.hemiLight);
 
-        this.keyLight = new THREE.DirectionalLight(0xfff7ed, 1.22);
-        this.keyLight.position.set(-5, 22, 14);
+        // Warm-neutral overhead studio softbox with natural center-to-edge falloff across the octaves
+        this.studioSpotTarget.position.set(0, 0.35, 2.75);
+        this.scene.add(this.studioSpotTarget);
+        this.studioSpot = new THREE.SpotLight(0xfff4e6, 2.35, 92, Math.PI / 3, 0.90, 0.55);
+        this.studioSpot.position.set(-2.2, 24.0, 11.2);
+        this.studioSpot.target = this.studioSpotTarget;
+        this.scene.add(this.studioSpot);
+        this.syncStudioLightBounds();
+
+        // Angled directional sculpting key light (matches directional black-key shadow cast slightly rightward)
+        this.keyLight = new THREE.DirectionalLight(0xfff6ea, 0.66);
+        this.keyLight.position.set(-9.5, 17.5, 12.0);
         this.scene.add(this.keyLight);
 
-        this.lipLight = new THREE.DirectionalLight(0xeeeae3, 0.30);
-        this.lipLight.position.set(2, 4.2, 22);
+        // Front-lip grazing studio fill catching overhanging white-key lips & sloped black-key noses
+        this.lipLight = new THREE.DirectionalLight(0xf5efe6, 0.40);
+        this.lipLight.position.set(3.5, 3.0, 24);
         this.scene.add(this.lipLight);
 
-        // Adaptive left & right wallpaper bounce rim lights catching chamfered ebony bevels
-        this.rimLightL = new THREE.DirectionalLight(0x5bb8f5, 0.62);
+        // Adaptive left & right wallpaper bounce rim lights catching chamfered satin-ebony micro-bevels
+        this.rimLightL = new THREE.DirectionalLight(0x5bb8f5, 0.56);
         this.rimLightL.position.set(-16, 10.5, -13);
         this.scene.add(this.rimLightL);
 
-        this.rimLightR = new THREE.DirectionalLight(0xf7a44c, 0.62);
+        this.rimLightR = new THREE.DirectionalLight(0xf7a44c, 0.56);
         this.rimLightR.position.set(16, 10.5, -13);
         this.scene.add(this.rimLightR);
 
@@ -557,8 +896,14 @@ export class Piano3DScene {
         }
     }
 
+    private syncStudioLightBounds() {
+        if (!this.studioSpot) return;
+        this.studioSpot.angle = Math.min(Math.PI * 0.44, Math.atan2(this.halfWidth * 1.18, 22.0));
+        this.studioSpot.distance = Math.max(76, this.halfWidth * 3.6);
+    }
+
     private syncAdaptiveLighting() {
-        this.hemiLight.color.setRGB(0.85, 0.87, 0.92).lerp(this.curPalette.ambient, 0.38);
+        this.hemiLight.color.setRGB(0.93, 0.90, 0.87).lerp(this.curPalette.ambient, 0.22);
         this.rimLightL.color.copy(this.curPalette.left);
         this.rimLightR.color.copy(this.curPalette.right);
 
@@ -644,6 +989,16 @@ export class Piano3DScene {
         this.chassisGroup.add(base);
     }
 
+    private getWhiteKeyTexture(cutL: number, cutR: number): THREE.CanvasTexture {
+        const id = `${cutL.toFixed(3)}|${cutR.toFixed(3)}`;
+        const hit = this.whiteTexCache.get(id);
+        if (hit) return hit;
+        const aniso = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+        const tex = makeWhiteKeyAlbedoTexture(cutL, cutR, aniso);
+        this.whiteTexCache.set(id, tex);
+        return tex;
+    }
+
     private whiteKeyGeometry(cutL: number, cutR: number, cache: Map<string, THREE.BufferGeometry>) {
         const id = `${cutL.toFixed(3)}|${cutR.toFixed(3)}`;
         const hit = cache.get(id);
@@ -683,7 +1038,7 @@ export class Piano3DScene {
 
         const pos = g.attributes.position as THREE.BufferAttribute;
         const frontThreshold = WHITE_L - 0.14;
-        const lipCutY = WHITE_H * 0.75;
+        const lipCutY = WHITE_H * 0.72;
 
         for (let i = 0; i < pos.count; i++) {
             const y = pos.getY(i);
@@ -691,16 +1046,17 @@ export class Piano3DScene {
             if (z >= frontThreshold) {
                 const frontMask = smooth(frontThreshold, WHITE_L - 0.05, z);
                 if (y >= lipCutY) {
-                    const lipProfile = smooth(lipCutY, lipCutY + 0.08, y);
-                    pos.setZ(i, z + 0.062 * frontMask * lipProfile);
+                    const lipProfile = smooth(lipCutY, lipCutY + 0.075, y);
+                    pos.setZ(i, z + 0.086 * frontMask * lipProfile);
                 } else {
-                    pos.setZ(i, z - 0.02 * frontMask);
+                    pos.setZ(i, z - 0.036 * frontMask);
                 }
             }
         }
 
         g.computeVertexNormals();
         const norm = g.attributes.normal as THREE.BufferAttribute;
+        const uv = g.attributes.uv as THREE.BufferAttribute;
         const colors = new Float32Array(pos.count * 3);
 
         for (let i = 0; i < pos.count; i++) {
@@ -711,38 +1067,46 @@ export class Piano3DScene {
             const ny = norm.getY(i);
             const nz = norm.getZ(i);
 
+            // Normalized top-down UVs so procedural ivory grain & soft black-key shadows map cleanly
+            const uCoord = Math.max(0, Math.min(1, (x + WHITE_W * 0.5) / WHITE_W));
+            const vCoord = Math.max(0, Math.min(1, 1 - z / WHITE_L));
+            uv.setXY(i, uCoord, vCoord);
+
             const yRatio = Math.max(0, Math.min(1, y / WHITE_H));
             let shade = 1.0;
 
+            // Deep dark recessed vertical sidewalls between adjacent keys
             const sideFactor = Math.abs(nx);
-            if (sideFactor > 0.35) {
-                const gapAo = 0.44 + 0.52 * Math.pow(yRatio, 1.3);
-                shade *= 1.0 - (1.0 - gapAo) * smooth(0.35, 0.85, sideFactor);
+            if (sideFactor > 0.32) {
+                const gapAo = 0.18 + 0.50 * Math.pow(yRatio, 1.85);
+                shade *= 1.0 - (1.0 - gapAo) * smooth(0.32, 0.84, sideFactor);
             }
 
-            if (z > frontThreshold && nz > 0.25) {
+            // Crisp overhanging front keytop lip & shadowed vertical front undercut
+            if (z > frontThreshold && nz > 0.22) {
                 if (y < lipCutY) {
                     const underLipDist = (lipCutY - y) / lipCutY;
-                    shade *= 0.60 + 0.28 * smooth(0.04, 0.68, underLipDist);
+                    shade *= 0.36 + 0.36 * smooth(0.05, 0.72, underLipDist);
                 } else {
-                    shade *= 1.03;
+                    shade *= 1.04;
                 }
             }
 
             if (ny > 0.6) {
                 if (z < 0.42) shade *= 0.90 + 0.10 * (z / 0.42);
                 if (z < zc + 0.16) {
-                    if (l > -hw + 0.03 && x < l + 0.12) shade *= 0.94 + 0.06 * smooth(l, l + 0.12, x);
-                    if (r < hw - 0.03 && x > r - 0.12) shade *= 0.94 + 0.06 * smooth(r, r - 0.12, x);
+                    if (l > -hw + 0.03 && x < l + 0.12) shade *= 0.92 + 0.08 * smooth(l, l + 0.12, x);
+                    if (r < hw - 0.03 && x > r - 0.12) shade *= 0.92 + 0.08 * smooth(r, r - 0.12, x);
                 }
             }
 
             const c3 = i * 3;
             colors[c3] = shade;
-            colors[c3 + 1] = shade * (0.990 + 0.010 * shade);
-            colors[c3 + 2] = shade * (0.972 + 0.028 * shade);
+            colors[c3 + 1] = shade * (0.992 + 0.008 * shade);
+            colors[c3 + 2] = shade * (0.976 + 0.024 * shade);
         }
 
+        uv.needsUpdate = true;
         g.setAttribute("color", new THREE.BufferAttribute(colors, 3));
         g.computeBoundingSphere();
         cache.set(id, g);
@@ -750,10 +1114,10 @@ export class Piano3DScene {
     }
 
     private blackKeyGeometry() {
-        const bs = 0.038;
-        const bt = 0.038;
+        const bs = 0.036;
+        const bt = 0.036;
         const bw = BLACK_W / 2 - bs;
-        const tw = BLACK_W * 0.34 - bs;
+        const tw = BLACK_W * 0.355 - bs;
         const h = BLACK_H - bs * 2;
         const s = new THREE.Shape();
         s.moveTo(-bw, 0);
@@ -767,7 +1131,7 @@ export class Piano3DScene {
             bevelEnabled: true,
             bevelThickness: bt,
             bevelSize: bs,
-            bevelSegments: 3,
+            bevelSegments: 4,
             curveSegments: 1,
         });
         g.translate(0, bs, bt);
@@ -776,29 +1140,44 @@ export class Piano3DScene {
         const front = BLACK_L - bt - 1e-4;
         for (let i = 0; i < pos.count; i++) {
             const z = pos.getZ(i);
-            if (z >= front) pos.setZ(i, z - (0.36 * Math.max(0, pos.getY(i))) / BLACK_H);
+            if (z >= front) pos.setZ(i, z - (0.40 * Math.max(0, pos.getY(i))) / BLACK_H);
         }
         g.computeVertexNormals();
 
         const norm = g.attributes.normal as THREE.BufferAttribute;
+        const uv = g.attributes.uv as THREE.BufferAttribute;
         const colors = new Float32Array(pos.count * 3);
         for (let i = 0; i < pos.count; i++) {
+            const x = pos.getX(i);
             const y = pos.getY(i);
-            const nx = Math.abs(norm.getX(i));
+            const z = pos.getZ(i);
+            const rawNx = norm.getX(i);
+            const nx = Math.abs(rawNx);
             const ny = norm.getY(i);
             const nz = Math.abs(norm.getZ(i));
             const yNorm = Math.max(0, Math.min(1, y / BLACK_H));
 
-            const isChamfer = (nx > 0.22 && ny > 0.22) || (nz > 0.22 && ny > 0.22);
-            let shade = 0.58 + 0.42 * yNorm;
-            if (isChamfer) shade *= 1.40;
-            else if (ny > 0.9) shade *= 0.95;
+            uv.setXY(
+                i,
+                Math.max(0, Math.min(1, (x + BLACK_W * 0.5) / BLACK_W)),
+                Math.max(0, Math.min(1, 1 - z / BLACK_L)),
+            );
+
+            // Sculpted tapered vertical walls + crisp micro-bevel specular edge highlight + calm satin crown
+            const isChamfer = (nx > 0.20 && ny > 0.20) || (nz > 0.20 && ny > 0.20);
+            let shade = 0.42 + 0.56 * Math.pow(yNorm, 0.85);
+            if (nx > 0.45 && ny < 0.55) {
+                shade *= rawNx < 0 ? 1.12 : 0.84;
+            }
+            if (isChamfer) shade *= 1.62;
+            else if (ny > 0.90) shade *= 0.86 + 0.08 * smooth(0.15, 0.90, z / BLACK_L);
 
             const c3 = i * 3;
             colors[c3] = shade;
             colors[c3 + 1] = shade * 1.01;
             colors[c3 + 2] = shade * 1.04;
         }
+        uv.needsUpdate = true;
         g.setAttribute("color", new THREE.BufferAttribute(colors, 3));
         g.computeBoundingSphere();
         return g;
@@ -818,18 +1197,24 @@ export class Piano3DScene {
         const cache = new Map<string, THREE.BufferGeometry>();
         const blackGeo = this.blackKeyGeometry();
 
-        const whiteBase = new THREE.MeshStandardMaterial({
+        const whiteBase = new THREE.MeshPhysicalMaterial({
             color: WHITE_IVORY_BASE,
-            roughness: 0.22,
-            metalness: 0.01,
-            envMapIntensity: 0.96,
+            roughness: 1.0,
+            roughnessMap: this.whiteRoughTex,
+            metalness: 0.0,
+            clearcoat: 0.28,
+            clearcoatRoughness: 0.22,
+            envMapIntensity: 0.92,
             vertexColors: true,
         });
-        const blackBase = new THREE.MeshStandardMaterial({
+        const blackBase = new THREE.MeshPhysicalMaterial({
             color: BLACK_EBONY_BASE,
-            roughness: 0.18,
-            metalness: 0.16,
-            envMapIntensity: 1.50,
+            roughness: 1.0,
+            roughnessMap: this.blackRoughTex,
+            metalness: 0.08,
+            clearcoat: 0.48,
+            clearcoatRoughness: 0.19,
+            envMapIntensity: 1.48,
             vertexColors: true,
         });
 
@@ -852,10 +1237,17 @@ export class Piano3DScene {
         for (const k of layout.keys) {
             const xNorm = k.x + k.w / 2;
             const x = xNorm * N - hw;
+            // Subtle warm studio center-to-edge vignette across the octaves
+            const edgeDist = (xNorm - 0.5) * 2;
+            const restShade = 1.0 - 0.125 * edgeDist * edgeDist;
+
             const group = new THREE.Group();
             let mesh: THREE.Mesh;
-            let mat: THREE.MeshStandardMaterial;
+            let mat: THREE.MeshPhysicalMaterial;
             let label: THREE.Mesh | null = null;
+            let labelMat: THREE.MeshBasicMaterial | null = null;
+            let hasLeftBlack = false;
+            let hasRightBlack = false;
             const cell = cellIdx++;
 
             if (k.black) {
@@ -863,12 +1255,13 @@ export class Piano3DScene {
                 mesh = new THREE.Mesh(blackGeo, mat);
                 group.position.set(x, BLACK_Y, 0);
 
-                // Sized cleanly inside the black key's flat crown (tighter on 88 keys so Do#/Sol#/⇧T never clip)
-                const lg = new THREE.PlaneGeometry(is88 ? 0.35 : 0.40, is88 ? 0.42 : 0.45);
+                // Cleanly centered inside the black key's flat satin crown
+                const lg = new THREE.PlaneGeometry(is88 ? 0.33 : 0.36, is88 ? 0.42 : 0.46);
                 applyCellUV(lg, cell);
                 lg.rotateX(-Math.PI / 2);
-                label = new THREE.Mesh(lg, this.blackLabelMat);
-                label.position.set(0, BLACK_H + 0.006, BLACK_L - 0.78);
+                labelMat = this.blackLabelMat.clone();
+                label = new THREE.Mesh(lg, labelMat);
+                label.position.set(0, BLACK_H + 0.006, BLACK_L - 0.88);
                 label.renderOrder = 2;
                 label.visible = this.labelVisible;
                 group.add(label);
@@ -878,9 +1271,12 @@ export class Piano3DScene {
                 const half = (k.w * N) / 2;
                 let cutL = -half;
                 let cutR = half;
+                hasLeftBlack = !!lb?.black;
+                hasRightBlack = !!rb?.black;
                 if (lb?.black) cutL = (centerOf(lb.midi) ?? 0) + (lb.w * N) / 2 + 0.052 - x;
                 if (rb?.black) cutR = (centerOf(rb.midi) ?? 0) - (rb.w * N) / 2 - 0.052 - x;
                 mat = whiteBase.clone();
+                mat.map = this.getWhiteKeyTexture(cutL, cutR);
                 mesh = new THREE.Mesh(this.whiteKeyGeometry(cutL, cutR, cache), mat);
                 group.position.set(x, 0, 0);
 
@@ -911,10 +1307,14 @@ export class Piano3DScene {
                 xNorm,
                 length: k.black ? BLACK_L : WHITE_L,
                 pressAngle: k.black ? PRESS_ANGLE_BLACK : PRESS_ANGLE_WHITE,
+                restShade,
+                hasLeftBlack,
+                hasRightBlack,
                 group,
                 mesh,
                 mat,
                 label,
+                labelMat,
                 angle: 0,
                 vel: 0,
                 level: 0,
@@ -936,6 +1336,23 @@ export class Piano3DScene {
     }
 
     private buildNotesAndGlows() {
+        // Dynamic recessed sidewall shadows cast by standing white keys onto pressed neighbors
+        const sideGeo = new THREE.PlaneGeometry(1, 1);
+        this.sideShadowAlphaAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_SIDE_SHADOWS), 1);
+        this.sideShadowFlipAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_SIDE_SHADOWS), 1);
+        this.sideShadowAlphaAttr.setUsage(THREE.DynamicDrawUsage);
+        this.sideShadowFlipAttr.setUsage(THREE.DynamicDrawUsage);
+        sideGeo.setAttribute("aAlpha", this.sideShadowAlphaAttr);
+        sideGeo.setAttribute("aFlip", this.sideShadowFlipAttr);
+
+        this.sideShadowMat = createSideShadowMaterial();
+        this.sideShadowMesh = new THREE.InstancedMesh(sideGeo, this.sideShadowMat, MAX_SIDE_SHADOWS);
+        this.sideShadowMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+        this.sideShadowMesh.frustumCulled = false;
+        this.sideShadowMesh.renderOrder = 3;
+        this.sideShadowMesh.count = 0;
+        this.scene.add(this.sideShadowMesh);
+
         const barGeo = new THREE.PlaneGeometry(1, 1);
         this.noteColorAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_NOTES * 3), 3);
         this.noteCoreAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_NOTES * 3), 3);
@@ -1010,6 +1427,13 @@ export class Piano3DScene {
         this.targetHudReservedPx = Math.max(8, px);
     }
 
+    setComboFeedbackEnabled(enabled: boolean) {
+        this.comboFeedbackEnabled = enabled;
+        if (!enabled) {
+            for (const r of this.rewards) r.active = false;
+        }
+    }
+
     setLayout(layout: KeyboardLayout) {
         if (layout.lo === this.layout.lo && layout.hi === this.layout.hi) return;
         this.layout = layout;
@@ -1018,6 +1442,7 @@ export class Piano3DScene {
         this.pointers.forEach(m => noteBus.noteOff(m));
         this.pointers.clear();
 
+        this.syncStudioLightBounds();
         this.buildChassis();
         this.buildKeys();
 
@@ -1043,6 +1468,12 @@ export class Piano3DScene {
         this.redrawLabelAtlas();
     }
 
+    /** Strips cramped ⇧ prefix from black-key PC labels so only the crisp single character renders. */
+    private formatKeycapText(raw: string, isBlack: boolean): string {
+        if (isBlack && raw.startsWith("⇧")) return raw.slice(1);
+        return raw;
+    }
+
     /**
      * Crisp, large, bold high-contrast keycap typography rendered onto a 2048x2048 atlas.
      */
@@ -1055,44 +1486,50 @@ export class Piano3DScene {
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         this.labelOrder.forEach((midi, i) => {
-            const txt = this.currentLabels.get(midi);
+            const raw = this.currentLabels.get(midi);
+            if (!raw) return;
+            const isBlack = this.keyByMidi.get(midi)?.black ?? false;
+            const txt = this.formatKeycapText(raw, isBlack);
             if (!txt) return;
             const cx = (i % LABEL_GRID) * cell + cell / 2;
             const cy = Math.floor(i / LABEL_GRID) * cell + cell / 2;
             const n = txt.length;
-            const isBlack = this.keyByMidi.get(midi)?.black ?? false;
             let size: number;
             let maxW: number;
             if (isBlack) {
+                // Single-char PC labels (1, 2, Q, W) render slightly larger & cleanly centered;
+                // Do-Re-Mi (Do#, Sol#) and C-D-E (C#, G#) remain crisp & unclipped across 61/76/88 keys
                 size = is88
                     ? n <= 1
-                        ? 96
+                        ? 128
                         : n === 2
-                          ? 74
+                          ? 86
                           : n === 3
-                            ? 56
-                            : 44
+                            ? 60
+                            : 48
                     : n <= 1
-                      ? 104
+                      ? 138
                       : n === 2
-                        ? 82
+                        ? 94
                         : n === 3
-                          ? 64
-                          : 50;
-                maxW = cell * (is88 ? 0.72 : 0.80);
+                          ? 68
+                          : 54;
+                maxW = cell * (is88 ? 0.78 : 0.84);
             } else {
-                size = n <= 1 ? 116 : n === 2 ? 92 : n === 3 ? 72 : 56;
+                size = n <= 1 ? 118 : n === 2 ? 92 : n === 3 ? 72 : 56;
                 maxW = cell * 0.88;
             }
             ctx.font = `700 ${size}px Inter, ui-sans-serif, system-ui, sans-serif`;
-            ctx.fillText(txt, cx, cy + 3, maxW);
+            ctx.fillText(txt, cx, cy + 2, maxW);
         });
         this.labelTex.needsUpdate = true;
     }
 
     setLearnLabelInfo(mode: KeyLabelMode, pcLabels: Map<number, string>) {
+        const modeChanged = this.labelMode !== mode;
         this.labelMode = mode;
         this.pcLabels = pcLabels;
+        if (modeChanged && this.currentLabels.size) this.redrawLabelAtlas();
     }
 
     dispose() {
@@ -1108,11 +1545,14 @@ export class Piano3DScene {
         window.removeEventListener("pointermove", this.onPointerMove);
         window.removeEventListener("pointerup", this.onPointerUp);
         window.removeEventListener("pointercancel", this.onPointerUp);
+        window.removeEventListener("keydown", this.onShiftKey);
+        window.removeEventListener("keyup", this.onShiftKey);
+        window.removeEventListener("blur", this.onWindowBlur);
 
         this.pointers.forEach(m => noteBus.noteOff(m));
         this.pointers.clear();
         this.unsubNotes();
-        if (player.onLearnHit) player.onLearnHit = null;
+        if (player.onPracticeHit) player.onPracticeHit = null;
         this.onTime = null;
 
         this.particles.dispose();
@@ -1134,6 +1574,10 @@ export class Piano3DScene {
         geos.forEach(g => g.dispose());
         texs.forEach(t => t.dispose());
 
+        this.whiteTexCache.forEach(t => t.dispose());
+        this.whiteTexCache.clear();
+        this.whiteRoughTex.dispose();
+        this.blackRoughTex.dispose();
         this.activityTex.dispose();
         this.bgPrevTex.dispose();
         this.bgCurrTex.dispose();
@@ -1168,8 +1612,16 @@ export class Piano3DScene {
     private solveCam(preset: CameraView): CamParams {
         const spec = VIEW_SPECS[preset];
         const aspect = Math.max(0.5, this.camera.aspect || 1.6);
-        const isCompactTop = preset === "top" && this.layout.whiteCount < 50;
-        const elev = isCompactTop ? (this.layout.whiteCount <= 40 ? 66.0 : 70.0) : spec.elev;
+        const isTop = preset === "top";
+        const isCompactTop = isTop && this.layout.whiteCount < 50;
+        // Subtle forward tilt in Cenital (54°..58°) reveals overhanging white lips & sculpted black sides
+        const elev = isTop
+            ? this.layout.whiteCount <= 40
+                ? 54.0
+                : this.layout.whiteCount < 50
+                  ? 56.0
+                  : 58.0
+            : spec.elev;
         const effectiveFov = aspect < 1 ? Math.max(45, spec.fov + 9) : spec.fov;
         const cam = this.camera;
         const prevFov = cam.fov;
@@ -1181,10 +1633,10 @@ export class Piano3DScene {
         };
         const corner = new THREE.Vector3();
         const rear = new THREE.Vector3();
-        const targetY = isCompactTop ? -0.92 : spec.elev > 66 ? -0.86 : spec.elev < 24 ? -0.94 : -0.92;
+        const targetY = isTop ? -0.94 : spec.elev < 24 ? -0.94 : -0.93;
         const marginX = 0.992;
-        // On 61/76 Cenital, cap keyboard vertical height to ~28% of viewport (0.56 NDC units) for spacious note runway
-        const maxTopSpanY = 0.56;
+        // Cap Cenital keyboard vertical height to ~28.5% of viewport (0.57 NDC) → ~69–71% vertical runway
+        const maxTopSpanY = 0.57;
 
         for (let i = 0; i < 68; i++) {
             this.placeCamera(cam, p);
@@ -1356,32 +1808,57 @@ export class Piano3DScene {
         );
     }
 
-    private handleLearnHit(midi: number, streak: number, chordSize: number) {
-        if (!player.learnMode || !player.song) return;
-        const now = performance.now() / 1000;
-        if (now - this.lastRewardAt < REWARD_COOLDOWN_SEC) return;
-        if (streak < 4 && !(chordSize >= 2 && streak >= 3)) return;
-        const key = this.keyByMidi.get(midi);
+    private handlePracticeHit(ev: PracticeHitEvent) {
+        if (!this.comboFeedbackEnabled || !player.song) return;
+        const key = this.keyByMidi.get(ev.midi);
         if (!key) return;
 
+        const now = performance.now() / 1000;
+        const isMilestone = ev.milestone !== null;
+
+        if (!isMilestone) {
+            if (ev.combo < 3) return;
+            if (now - this.lastMilestoneAt < MILESTONE_HOLD_COOLDOWN_SEC) return;
+            if (now - this.lastRewardAt < MICRO_CALLOUT_COOLDOWN_SEC) return;
+            // Never stack overlapping micro-callouts during fast runs or chords
+            for (let i = 0; i < this.rewards.length; i++) {
+                if (this.rewards[i].active) return;
+            }
+        }
+
         let text: string;
-        if (streak >= 10 || (chordSize >= 2 && streak >= 5)) text = "¡Perfecto!";
-        else if (streak >= 6) text = "¡Preciso!";
-        else text = "¡Bien!";
-        if (text === this.lastRewardWord && streak >= 6) {
-            const idx = REWARD_WORDS.indexOf(text as (typeof REWARD_WORDS)[number]);
-            text = REWARD_WORDS[(idx + 1) % REWARD_WORDS.length];
+        if (ev.milestone) {
+            text = ev.milestone;
+            this.lastMilestoneAt = now;
+        } else {
+            if (ev.combo >= 10 || ev.chordSize >= 2 || ev.timingErrorMs <= 75) {
+                text = "Perfecto";
+            } else if (ev.combo >= 6 || ev.timingErrorMs <= 145) {
+                text = "Fino";
+            } else {
+                text = "Bien";
+            }
+            if (text === this.lastRewardWord) {
+                const idx = MICRO_CALLOUT_WORDS.indexOf(text as (typeof MICRO_CALLOUT_WORDS)[number]);
+                text = MICRO_CALLOUT_WORDS[(idx + 1) % MICRO_CALLOUT_WORDS.length];
+            }
+            this.lastRewardWord = text;
         }
         this.lastRewardAt = now;
-        this.lastRewardWord = text;
 
-        const r = this.rewards.find(x => !x.active) ?? this.rewards.reduce((a, b) => (a.age > b.age ? a : b));
+        // Keep at most one floating word visible so chords or milestones never overlap
+        for (let i = 0; i < this.rewards.length; i++) {
+            this.rewards[i].active = false;
+        }
+
+        const r = this.rewards[0];
         r.active = true;
         r.text = text;
-        r.color = resolveAdaptiveHex(this.curPalette, midi, midi >= 60 ? 0 : 1);
-        r.x = Math.max(-this.halfWidth + 2, Math.min(this.halfWidth - 2, key.x));
+        r.milestone = isMilestone;
+        r.color = resolveAdaptiveHex(this.curPalette, ev.midi, ev.midi >= 60 ? 0 : 1);
+        r.x = Math.max(-this.halfWidth + 2.4, Math.min(this.halfWidth - 2.4, key.x));
         r.age = 0;
-        r.duration = 0.95;
+        r.duration = isMilestone ? 1.32 : 0.92;
     }
 
     // =========================================================================
@@ -1446,9 +1923,10 @@ export class Piano3DScene {
             this.prevSongTime = 0;
             this.prevSongActive.clear();
             this.lastRewardAt = -999;
+            this.lastMilestoneAt = -999;
             for (const r of this.rewards) r.active = false;
         }
-        if (!player.learnMode || !song) {
+        if (!song || !this.comboFeedbackEnabled) {
             for (const r of this.rewards) r.active = false;
         }
 
@@ -1589,6 +2067,10 @@ export class Piano3DScene {
         const targetShimmer = !inSong && liveDownCount >= 2 ? Math.min(1, (liveDownCount - 1) * 0.30) : 0;
         this.chordShimmer += (targetShimmer - this.chordShimmer) * (1 - Math.exp(-dt * 8.0));
 
+        const shiftTarget = this.shiftHeld ? 1 : 0;
+        const shiftRate = shiftTarget > this.shiftLevel ? 28.0 : 13.0;
+        this.shiftLevel += (shiftTarget - this.shiftLevel) * (1 - Math.exp(-dt * shiftRate));
+
         for (let idx = 0; idx < keyCount; idx++) {
             const k = this.keys[idx];
             const songHand = this.songActive.get(k.midi);
@@ -1647,8 +2129,10 @@ export class Piano3DScene {
                 k.angle = -0.008;
                 k.vel = 0;
             }
+            const dep = Math.max(0, Math.min(1, k.angle / k.pressAngle));
             k.group.rotation.x = k.angle;
-            this.depressNorm[idx] = Math.max(0, Math.min(1, k.angle / k.pressAngle));
+            k.group.position.y = (k.black ? BLACK_Y : 0) - dep * (k.black ? PRESS_SINK_BLACK : PRESS_SINK_WHITE);
+            this.depressNorm[idx] = dep;
 
             this.spillR[idx] = 0;
             this.spillG[idx] = 0;
@@ -1760,9 +2244,12 @@ export class Piano3DScene {
         }
 
         let glowCount = 0;
+        let sideShadowCount = 0;
         const glowColArr = this.glowColorAttr.array as Float32Array;
         const glowCoreArr = this.glowCoreAttr.array as Float32Array;
         const glowStrArr = this.glowStrAttr.array as Float32Array;
+        const sideAlphaArr = this.sideShadowAlphaAttr.array as Float32Array;
+        const sideFlipArr = this.sideShadowFlipAttr.array as Float32Array;
 
         for (let i = 0; i < keyCount; i++) {
             const k = this.keys[i];
@@ -1772,38 +2259,104 @@ export class Piano3DScene {
             // Hide static 3D label only while Wait Mode renders the integrated target character directly on the key
             if (k.label) k.label.visible = this.labelVisible && !isTarget;
 
+            // Black-key label contrast: subtly muted while idle in PC mode, brightening sharply on Shift / press / target
+            if (k.black && k.labelMat) {
+                if (this.labelMode === "pc") {
+                    const boost = Math.max(this.shiftLevel, isTarget ? 1.0 : 0, Math.min(1, k.level * 1.15));
+                    k.labelMat.opacity = 0.44 + 0.56 * boost;
+                    k.labelMat.color.copy(BLACK_LABEL_IDLE).lerp(BLACK_LABEL_BRIGHT, boost);
+                } else {
+                    const boost = Math.max(isTarget ? 1.0 : 0, Math.min(1, k.level));
+                    k.labelMat.opacity = 0.80 + 0.20 * boost;
+                    k.labelMat.color.copy(BLACK_LABEL_IDLE).lerp(BLACK_LABEL_BRIGHT, 0.55 + 0.45 * boost);
+                }
+            }
+
             // Lift pressed/target key tint perceptually so dark indigo/blue/violet hues stay luminous (never muddy navy/maroon)
             const lum = 0.2126 * k.color.r + 0.7152 * k.color.g + 0.0722 * k.color.b;
             const liftAmt = lum < 0.38 ? 0.36 + (0.38 - lum) * 0.58 : 0.28;
             this.tmpKeyTint.copy(k.color).lerp(KEY_TINT_LIFT, Math.min(0.62, liftAmt));
 
             if (!k.black) {
-                let leftUnpressed = 1.0;
-                let rightUnpressed = 1.0;
+                let leftDep = 0;
+                let rightDep = 0;
+                let hasLeftNeighbor = false;
+                let hasRightNeighbor = false;
                 for (let l = i - 1; l >= Math.max(0, i - 2); l--) {
                     if (!this.keys[l].black) {
-                        leftUnpressed = 1.0 - this.depressNorm[l];
+                        leftDep = this.depressNorm[l];
+                        hasLeftNeighbor = true;
                         break;
                     }
                 }
                 for (let r = i + 1; r <= Math.min(keyCount - 1, i + 2); r++) {
                     if (!this.keys[r].black) {
-                        rightUnpressed = 1.0 - this.depressNorm[r];
+                        rightDep = this.depressNorm[r];
+                        hasRightNeighbor = true;
                         break;
                     }
                 }
+                const leftUnpressed = hasLeftNeighbor ? 1.0 - leftDep : 1.0;
+                const rightUnpressed = hasRightNeighbor ? 1.0 - rightDep : 1.0;
                 const neighborCover = 0.5 * (leftUnpressed + rightUnpressed);
                 const neighborDrop = 1.0 - neighborCover;
-                const shadowAmt = Math.min(1, myDep * (0.44 + 0.50 * neighborCover) + neighborDrop * 0.12);
-                k.mat.color.copy(WHITE_IVORY_BASE).lerp(WHITE_IVORY_SHADOW, shadowAmt);
+                const shadowAmt = Math.min(1, myDep * (0.48 + 0.50 * neighborCover) + neighborDrop * 0.10);
+                this.tmpRestColor.copy(WHITE_IVORY_BASE).multiplyScalar(k.restShade);
+                k.mat.color.copy(this.tmpRestColor).lerp(WHITE_IVORY_SHADOW, shadowAmt);
                 if (k.level > 0.04) {
                     const tintAmt = isTarget
                         ? Math.min(0.68, 0.44 + 0.22 * pulse)
                         : Math.min(0.46, k.level * 0.36);
                     k.mat.color.lerp(this.tmpKeyTint, tintAmt);
                 }
+
+                // Dynamic recessed sidewall shadows cast by standing neighbor white keys onto depressed key edges
+                if (myDep > 0.04) {
+                    const leftHigher = hasLeftNeighbor ? Math.max(0, myDep - leftDep) : myDep * 0.55;
+                    const rightHigher = hasRightNeighbor ? Math.max(0, myDep - rightDep) : myDep * 0.55;
+                    const ca = Math.cos(k.angle);
+                    const sa = Math.sin(k.angle);
+                    const ly = WHITE_H + 0.004;
+                    this.tmpKeyQuat.setFromAxisAngle(this.tmpXAxis, k.angle);
+                    this.tmpSideQuat.copy(this.tmpKeyQuat).multiply(this.flatQuat);
+                    const stripW = 0.22;
+
+                    if (leftHigher > 0.04 && sideShadowCount < MAX_SIDE_SHADOWS) {
+                        const z0 = k.hasLeftBlack ? BLACK_L + 0.08 : 0.10;
+                        const z1 = WHITE_L - 0.05;
+                        const zMid = (z0 + z1) * 0.5;
+                        this.tmpP.set(
+                            k.x - WHITE_W * 0.5 + stripW * 0.5,
+                            k.group.position.y + ly * ca - zMid * sa,
+                            ly * sa + zMid * ca,
+                        );
+                        this.tmpS.set(stripW, z1 - z0, 1);
+                        this.tmpM.compose(this.tmpP, this.tmpSideQuat, this.tmpS);
+                        this.sideShadowMesh.setMatrixAt(sideShadowCount, this.tmpM);
+                        sideAlphaArr[sideShadowCount] = Math.min(0.50, leftHigher * 0.48);
+                        sideFlipArr[sideShadowCount] = 0.0;
+                        sideShadowCount++;
+                    }
+                    if (rightHigher > 0.04 && sideShadowCount < MAX_SIDE_SHADOWS) {
+                        const z0 = k.hasRightBlack ? BLACK_L + 0.08 : 0.10;
+                        const z1 = WHITE_L - 0.05;
+                        const zMid = (z0 + z1) * 0.5;
+                        this.tmpP.set(
+                            k.x + WHITE_W * 0.5 - stripW * 0.5,
+                            k.group.position.y + ly * ca - zMid * sa,
+                            ly * sa + zMid * ca,
+                        );
+                        this.tmpS.set(stripW, z1 - z0, 1);
+                        this.tmpM.compose(this.tmpP, this.tmpSideQuat, this.tmpS);
+                        this.sideShadowMesh.setMatrixAt(sideShadowCount, this.tmpM);
+                        sideAlphaArr[sideShadowCount] = Math.min(0.50, rightHigher * 0.48);
+                        sideFlipArr[sideShadowCount] = 1.0;
+                        sideShadowCount++;
+                    }
+                }
             } else {
-                k.mat.color.copy(BLACK_EBONY_BASE).lerp(BLACK_EBONY_PRESSED, myDep * 0.55);
+                this.tmpRestColor.copy(BLACK_EBONY_BASE).multiplyScalar(0.90 + 0.10 * k.restShade);
+                k.mat.color.copy(this.tmpRestColor).lerp(BLACK_EBONY_PRESSED, myDep * 0.65);
                 if (k.level > 0.04) {
                     const bTint = isTarget ? 0.46 + 0.24 * pulse : Math.min(0.32, k.level * 0.26);
                     k.mat.color.lerp(this.tmpKeyTint, bTint);
@@ -1855,6 +2408,11 @@ export class Piano3DScene {
                 glowCount++;
             }
         }
+
+        this.sideShadowMesh.count = sideShadowCount;
+        this.sideShadowMesh.instanceMatrix.needsUpdate = true;
+        this.sideShadowAlphaAttr.needsUpdate = true;
+        this.sideShadowFlipAttr.needsUpdate = true;
 
         this.contactGlowMesh.count = glowCount;
         this.contactGlowMesh.instanceMatrix.needsUpdate = true;
@@ -2098,8 +2656,10 @@ export class Piano3DScene {
     // =========================================================================
 
     private resolveDisplayLabel(midi: number): string {
+        const isBlack = this.keyByMidi.get(midi)?.black ?? false;
         if (this.labelMode === "pc") {
-            return this.pcLabels.get(midi) ?? noteName(midi, "letters", false);
+            const raw = this.pcLabels.get(midi) ?? noteName(midi, "letters", false);
+            return this.formatKeycapText(raw, isBlack);
         }
         if (this.labelMode === "solfege") {
             return noteName(midi, "solfege", false);
@@ -2190,25 +2750,26 @@ export class Piano3DScene {
                 const hex = resolveAdaptiveHex(this.curPalette, midi, hand);
 
                 const wy = key.black ? BLACK_Y + BLACK_H + 0.02 : WHITE_H + 0.02;
-                const wz = key.black ? BLACK_L - 0.78 : WHITE_L - 0.96;
+                const wz = key.black ? BLACK_L - 0.88 : WHITE_L - 0.96;
                 const pt = this.projectToPx(key.x, wy, wz);
                 if (!pt) continue;
 
                 const [kx, ky] = pt;
                 const pc = this.pcLabels.get(midi);
-                const labelTxt =
+                const rawLabel =
                     this.labelMode === "solfege"
                         ? noteName(midi, "solfege", false)
                         : this.labelMode === "letters" || this.labelMode === "off"
                           ? noteName(midi, "letters", false)
                           : (pc ?? noteName(midi, "letters", false));
+                const labelTxt = this.formatKeycapText(rawLabel, key.black);
 
-                const keyPxW = (key.black ? BLACK_W * 0.76 : WHITE_W * 0.88) * this.waterfallPxPerUnit;
+                const keyPxW = (key.black ? BLACK_W * 0.78 : WHITE_W * 0.88) * this.waterfallPxPerUnit;
                 const baseScale =
-                    labelTxt.length <= 1 ? 0.66 : labelTxt.length === 2 ? 0.52 : labelTxt.length === 3 ? 0.40 : 0.34;
+                    labelTxt.length <= 1 ? 0.74 : labelTxt.length === 2 ? 0.54 : labelTxt.length === 3 ? 0.40 : 0.34;
                 const fontSize = Math.max(
-                    key.black ? 9.5 : 12,
-                    Math.min(key.black ? (is88 ? 11.5 : 13.5) : 18.5, keyPxW * baseScale * (1.06 + 0.08 * pulse)),
+                    key.black ? 10.5 : 12,
+                    Math.min(key.black ? (is88 ? 13.0 : 15.0) : 18.5, keyPxW * baseScale * (1.06 + 0.08 * pulse)),
                 );
 
                 // Soft luminous radial shimmer right on the keycap face (no boxy pill!)
@@ -2244,7 +2805,7 @@ export class Piano3DScene {
             }
         }
 
-        // 3. Crisp floating Learn Mode streak praise
+        // 3. Crisp, restrained floating studio feedback callouts (micro-callouts & milestones)
         for (let i = 0; i < this.rewards.length; i++) {
             const r = this.rewards[i];
             if (!r.active) continue;
@@ -2254,20 +2815,61 @@ export class Piano3DScene {
                 r.active = false;
                 continue;
             }
-            const ease = 1 - Math.pow(1 - p, 2.2);
-            const pt = this.projectToPx(r.x, DECK_Y + 1.65 + ease * 1.15, HIT_Z - 0.5);
+            const ease = 1 - Math.pow(1 - p, 2.3);
+            const lift = r.milestone ? 1.55 : 1.05;
+            const pt = this.projectToPx(r.x, DECK_Y + 1.55 + ease * lift, HIT_Z - 0.45);
             if (!pt) continue;
-            const alpha = p < 0.14 ? p / 0.14 : p < 0.5 ? 1 : Math.pow(1 - (p - 0.5) / 0.5, 1.45);
+
+            const fadeInEnd = r.milestone ? 0.14 : 0.16;
+            const holdEnd = r.milestone ? 0.58 : 0.48;
+            const alpha =
+                p < fadeInEnd
+                    ? p / fadeInEnd
+                    : p < holdEnd
+                      ? 1
+                      : Math.pow(1 - (p - holdEnd) / (1 - holdEnd), 1.5);
+
+            // Subtle crisp pop-in on milestones, calm gentle rise on micro-callouts
+            const popScale = r.milestone
+                ? p < 0.16
+                    ? 0.86 + 0.18 * (p / 0.16)
+                    : p < 0.30
+                      ? 1.04 - 0.04 * ((p - 0.16) / 0.14)
+                      : 1.0
+                : 0.96 + 0.04 * ease;
 
             ctx.save();
-            ctx.globalAlpha = alpha;
+            ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+            ctx.translate(pt[0], pt[1]);
+            ctx.scale(popScale, popScale);
             ctx.textAlign = "center";
             ctx.textBaseline = "middle";
-            ctx.font = "600 18px Inter, ui-sans-serif, system-ui, sans-serif";
-            ctx.shadowColor = r.color;
-            ctx.shadowBlur = 12;
-            ctx.fillStyle = "#ffffff";
-            ctx.fillText(r.text, pt[0], pt[1]);
+            ctx.lineJoin = "round";
+
+            if (r.milestone) {
+                ctx.font = "700 21px Inter, ui-sans-serif, system-ui, sans-serif";
+                ctx.lineWidth = 4.2;
+                ctx.strokeStyle = "rgba(8, 10, 18, 0.72)";
+                ctx.strokeText(r.text, 0, 0);
+                ctx.shadowColor = r.color;
+                ctx.shadowBlur = 16;
+                ctx.fillStyle = r.color;
+                ctx.fillText(r.text, 0, 0);
+                // Soft crisp incandescent highlight pass so text stays razor-readable on every wallpaper
+                ctx.shadowBlur = 0;
+                ctx.globalAlpha *= 0.42;
+                ctx.fillStyle = "#ffffff";
+                ctx.fillText(r.text, 0, 0);
+            } else {
+                ctx.font = "600 15px Inter, ui-sans-serif, system-ui, sans-serif";
+                ctx.lineWidth = 3.2;
+                ctx.strokeStyle = "rgba(8, 10, 18, 0.62)";
+                ctx.strokeText(r.text, 0, 0);
+                ctx.shadowColor = r.color;
+                ctx.shadowBlur = 10;
+                ctx.fillStyle = "rgba(247, 250, 255, 0.94)";
+                ctx.fillText(r.text, 0, 0);
+            }
             ctx.restore();
         }
     }

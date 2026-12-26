@@ -35,6 +35,11 @@ interface Props {
     loopA: number | null;
     loopB: number | null;
     loopEnabled: boolean;
+    showCombo: boolean;
+    hits: number;
+    combo: number;
+    maxCombo: number;
+    accuracy: number;
     scene: Piano3DScene | null;
     onCloseSong: () => void;
 }
@@ -54,6 +59,11 @@ export function TopBar({
     loopA,
     loopB,
     loopEnabled,
+    showCombo,
+    hits,
+    combo,
+    maxCombo,
+    accuracy,
     scene,
     onCloseSong,
 }: Props) {
@@ -102,7 +112,8 @@ export function TopBar({
     const loopEndPct = song && loopB !== null ? Math.min(100, Math.max(0, (loopB / song.duration) * 100)) : null;
 
     return (
-        <header className="pointer-events-none fixed inset-x-0 top-2.5 z-30 flex justify-center px-3">
+        <>
+            <header className="pointer-events-none fixed inset-x-0 top-2.5 z-30 flex justify-center px-3">
             <nav
                 aria-label="Barra principal"
                 className="klem-bar pointer-events-auto flex h-[44px] max-w-[calc(100vw-20px)] items-center gap-2 rounded-[15px] px-2.5"
@@ -204,7 +215,7 @@ export function TopBar({
                             <div className="flex shrink-0 items-center gap-1">
                                 <button
                                     type="button"
-                                    onClick={() => player.seek(0)}
+                                    onClick={() => player.restart()}
                                     aria-label="Reiniciar canción"
                                     title="Reiniciar al principio (0:00)"
                                     className="klem-circle-btn"
@@ -321,5 +332,44 @@ export function TopBar({
                 </div>
             </nav>
         </header>
+
+        {/* Tasteful calm smoked-glass combo/hits pill (upper-right, below top bar, never blocking piano) */}
+        {showCombo && song && hits > 0 && (
+            <div
+                role="status"
+                aria-live="polite"
+                aria-label={`Racha ${combo}, ${hits} aciertos, ${accuracy}% precisión`}
+                title={`Racha máx. ×${maxCombo}`}
+                className="klem-combo-pill pointer-events-none fixed right-3.5 top-[62px] z-20 flex h-[34px] items-center gap-2.5 rounded-full px-3"
+            >
+                <span
+                    key={combo > 0 ? `c-${combo}` : "c-0"}
+                    className={`font-mono text-[13.5px] font-semibold tracking-[-0.02em] tabular-nums ${combo > 0 ? "klem-combo-pop" : ""}`}
+                    style={{
+                        color: combo > 0 ? accent : "var(--klem-ink-muted)",
+                        textShadow:
+                            combo >= 15
+                                ? `0 0 12px color-mix(in srgb, ${accent} 48%, transparent)`
+                                : undefined,
+                    }}
+                >
+                    ×{combo}
+                </span>
+
+                <span className="klem-divider !h-3.5" aria-hidden="true" />
+
+                <span className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
+                    <span className="text-[var(--klem-ink-soft)]">
+                        {hits}{" "}
+                        <span className="text-[10px] font-normal text-[var(--klem-ink-muted)]">
+                            {hits === 1 ? "hit" : "hits"}
+                        </span>
+                    </span>
+                    <span className="text-[var(--klem-ink-muted)]">·</span>
+                    <span className="text-[var(--klem-ink-soft)]">{accuracy}%</span>
+                </span>
+            </div>
+        )}
+    </>
     );
 }

@@ -64,8 +64,12 @@ export function buildSong(id: string, title: string, raw: SongNote[]): Song {
     return { id, title, notes, duration: end + 0.8, minMidi, maxMidi };
 }
 
-export async function parseMidiFile(file: File): Promise<Song> {
-    const buf = await file.arrayBuffer();
+export function parseMidiArrayBuffer(
+    buf: ArrayBuffer,
+    id: string,
+    fallbackTitle: string,
+    preferFallbackTitle = false,
+): Song {
     const midi = new Midi(buf);
     // Pistas con notas, ignorando percusión (canal 10 -> índice 9)
     const tracks = midi.tracks.filter(t => t.notes.length > 0 && t.channel !== 9);
@@ -93,6 +97,14 @@ export async function parseMidiFile(file: File): Promise<Song> {
             hand: (n.midi >= 60 ? 0 : 1) as 0 | 1,
         }));
     }
-    const title = (midi.name || file.name.replace(/\.(mid|midi)$/i, "")).trim() || "Canción MIDI";
-    return buildSong(`file:${file.name}:${file.size}`, title, raw);
+    const cleanFallback = fallbackTitle.trim();
+    const midiName = (midi.name || "").trim();
+    const title = (preferFallbackTitle ? cleanFallback || midiName : midiName || cleanFallback) || "Canción MIDI";
+    return buildSong(id, title, raw);
+}
+
+export async function parseMidiFile(file: File): Promise<Song> {
+    const buf = await file.arrayBuffer();
+    const fallback = file.name.replace(/\.(mid|midi)$/i, "");
+    return parseMidiArrayBuffer(buf, `file:${file.name}:${file.size}`, fallback, false);
 }

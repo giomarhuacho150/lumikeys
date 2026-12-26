@@ -1,10 +1,26 @@
-import { buildSong, type Song, type SongNote } from "./song";
+import { buildSong, parseMidiArrayBuffer, type Song, type SongNote } from "./song";
 
 export interface DemoSpec {
     id: string;
     title: string;
     meta: string;
     build: () => Song;
+}
+
+export interface MidiDemoManifestEntry {
+    id: string;
+    title: string;
+    composer: string;
+    file: string;
+}
+
+export interface DemoCatalogItem {
+    id: string;
+    title: string;
+    composer?: string;
+    badge: string;
+    source: "midi" | "builtin";
+    file?: string;
 }
 
 const NOTE_MAP: Record<string, number> = {
@@ -292,7 +308,96 @@ export const DEMO_SPECS: readonly DemoSpec[] = [
     { id: "demo:chromatic-etude", title: "Estudio Cromático", meta: "Impresionista · 0:24", build: buildChromaticEtude },
 ];
 
+export const BUILTIN_DEMO_ITEMS: readonly DemoCatalogItem[] = DEMO_SPECS.map(d => ({
+    id: d.id,
+    title: d.title,
+    badge: d.meta.split("·").pop()?.trim() ?? "",
+    source: "builtin",
+}));
+
 const demoCache = new Map<string, Song>();
+const manifestEntryById = new Map<string, MidiDemoManifestEntry>();
+let catalogPromise: Promise<readonly DemoCatalogItem[]> | null = null;
+
+function resolvePublicUrl(relPath: string): string {
+    const base = import.meta.env.BASE_URL || "/";
+    const normalizedBase = base.endsWith("/") ? base : `${base}/`;
+    const normalizedPath = relPath.replace(/^\/+/, "");
+    return `${normalizedBase}${normalizedPath}`;
+}
+
+function resolveDemoMidiUrl(file: string): string {
+    const trimmed = file.trim().replace(/^\/+/, "");
+    const withDir = trimmed.startsWith("demos/") ? trimmed : `demos/${trimmed}`;
+    const encoded = withDir
+        .split("/")
+        .map(seg => encodeURIComponent(seg))
+        .join("/");
+    return resolvePublicUrl(encoded);
+}
+
+function isManifestEntry(v: unknown): v is MidiDemoManifestEntry {
+    if (!v || typeof v !== "object") return false;
+    const obj = v as Record<string, unknown>;
+    return (
+        typeof obj.id === "string" &&
+        obj.id.trim().length > 0 &&
+        typeof obj.title === "string" &&
+        obj.title.trim().length > 0 &&
+        typeof obj.file === "string" &&
+        obj.file.trim().length > 0 &&
+        (obj.composer === undefined || typeof obj.composer === "string")
+    );
+}
+
+/**
+ * Carga `public/demos/manifest.json` usando `import.meta.env.BASE_URL`.
+ * Si contiene archivos `.mid`, aparecen primero seguidos de las demos integradas;
+ * si está vacío o no existe, hace fallback automático a las demos integradas.
+ */
+export function loadDemoCatalog(): Promise<readonly DemoCatalogItem[]> {
+    if (catalogPromise) return catalogPromise;
+
+    catalogPromise = (async () => {
+        try {
+            const res = await fetch(resolvePublicUrl("demos/manifest.json"), { cache: "no-cache" });
+            if (!res.ok) return BUILTIN_DEMO_ITEMS;
+            const data: unknown = await res.json();
+            const rawSongs = Array.isArray(data)
+                ? data
+                : data && typeof data === "object" && Array.isArray((data as { songs?: unknown }).songs)
+                  ? (data as { songs: unknown[] }).songs
+                  : [];
+
+            manifestEntryById.clear();
+            const midiItems: DemoCatalogItem[] = [];
+            for (const item of rawSongs) {
+                if (!isManifestEntry(item)) continue;
+                const entry: MidiDemoManifestEntry = {
+                    id: item.id.trim(),
+                    title: item.title.trim(),
+                    composer: typeof item.composer === "string" ? item.composer.trim() : "",
+                    file: item.file.trim(),
+                };
+                manifestEntryById.set(entry.id, entry);
+                midiItems.push({
+                    id: entry.id,
+                    title: entry.title,
+                    composer: entry.composer || undefined,
+                    badge: ".mid",
+                    source: "midi",
+                    file: entry.file,
+                });
+            }
+
+            return midiItems.length > 0 ? [...midiItems, ...BUILTIN_DEMO_ITEMS] : BUILTIN_DEMO_ITEMS;
+        } catch {
+            return BUILTIN_DEMO_ITEMS;
+        }
+    })();
+
+    return catalogPromise;
+}
 
 export function getDemoSong(id: string): Song {
     let song = demoCache.get(id);
@@ -302,4 +407,27 @@ export function getDemoSong(id: string): Song {
         demoCache.set(spec.id, song);
     }
     return song;
+}
+
+/** Carga una demo real `.mid` del manifiesto (via `@tonejs/midi`) o una demo integrada. */
+export async function loadDemoSong(id: string): Promise<Song> {
+    const cached = demoCache.get(id);
+    if (cached) return cached;
+
+    if (!manifestEntryById.has(id)) {
+        await loadDemoCatalog();
+    }
+    const manifestEntry = manifestEntryById.get(id);
+    if (manifestEntry) {
+        const res = await fetch(resolveDemoMidiUrl(manifestEntry.file));
+        if (!res.ok) {
+            throw new Error(`No se pudo descargar ${manifestEntry.file} (${res.status})`);
+        }
+        const buf = await res.arrayBuffer();
+        const song = parseMidiArrayBuffer(buf, manifestEntry.id, manifestEntry.title, true);
+        demoCache.set(manifestEntry.id, song);
+        return song;
+    }
+
+    return getDemoSong(id);
 }

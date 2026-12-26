@@ -436,6 +436,31 @@
         box-shadow: 0 10px 26px -6px rgba(0, 0, 0, 0.55);
     }
 
+    /* Calm smoked-glass practice combo/hits pill (upper-right, below top bar) */
+    .klem-combo-pill {
+        background: linear-gradient(
+            180deg,
+            rgba(var(--klem-surface-rgb), 0.86) 0%,
+            rgba(var(--klem-deep-rgb), 0.84) 100%
+        );
+        border: 1px solid rgba(var(--klem-border-rgb), 0.14);
+        box-shadow:
+            0 10px 26px -6px rgba(3, 5, 10, 0.52),
+            0 2px 6px rgba(3, 5, 10, 0.28),
+            inset 0 1px 0 rgba(var(--klem-border-rgb), 0.15);
+        color: var(--klem-ink);
+        animation: klemPopEnter 180ms var(--spring);
+        transition:
+            background 340ms var(--ease-silk),
+            border-color 340ms var(--ease-silk);
+    }
+
+    .klem-combo-pop {
+        display: inline-block;
+        transform-origin: center bottom;
+        animation: klemComboPop 210ms var(--spring);
+    }
+
     /* Sleek tactile toggle switch */
     .klem-switch {
         position: relative;
@@ -510,5 +535,14 @@
     }
     to {
         opacity: 1;
+    }
+}
+
+@keyframes klemComboPop {
+    0% {
+        transform: scale(1.22);
+    }
+    100% {
+        transform: scale(1);
     }
 }
