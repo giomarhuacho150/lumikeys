@@ -155,3 +155,17 @@ export const TrashIcon = (p: SVGProps<SVGSVGElement>) => (
         <path d="M6.5 7 7.4 19a2 2 0 0 0 2 1.8h5.2a2 2 0 0 0 2-1.8L17.5 7" />
     </svg>
 );
+
+export const AudioWaveIcon = (p: SVGProps<SVGSVGElement>) => (
+    <svg {...base(p)}>
+        <path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4" />
+    </svg>
+);
+
+export const DownloadIcon = (p: SVGProps<SVGSVGElement>) => (
+    <svg {...base(p)}>
+        <path d="M12 4v11" />
+        <path d="m7.5 11.5 4.5 4.5 4.5-4.5" />
+        <path d="M4 17v1.5A2.5 2.5 0 0 0 6.5 21h11a2.5 2.5 0 0 0 2.5-2.5V17" />
+    </svg>
+);

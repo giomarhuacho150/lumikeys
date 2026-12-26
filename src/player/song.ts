@@ -9,6 +9,12 @@ export interface SongNote {
     hand: 0 | 1; // 0 = derecha / pista principal, 1 = izquierda / acompañamiento
 }
 
+export interface OriginalAudioTrack {
+    buffer: AudioBuffer;
+    /** Desplazamiento (s) aplicado por LEAD_IN: songTime = audioTime + timeOffset. */
+    timeOffset: number;
+}
+
 export interface Song {
     id: string;
     title: string;
@@ -16,6 +22,8 @@ export interface Song {
     duration: number;
     minMidi: number;
     maxMidi: number;
+    /** Pista de audio original decodificada en memoria (solo canciones extraídas de audio/vídeo). */
+    originalAudio?: OriginalAudioTrack;
 }
 
 /** Silencio inicial para que las notas tengan tiempo de caer hacia el teclado. */
@@ -25,7 +33,12 @@ export const LEAD_IN = 2.0;
  * Construye una Song normalizada conservando el rango completo de 88 teclas (A0..C8, MIDI 21..108)
  * sin recortar ni plegar ninguna nota.
  */
-export function buildSong(id: string, title: string, raw: SongNote[]): Song {
+export function buildSong(
+    id: string,
+    title: string,
+    raw: SongNote[],
+    originalAudioBuffer?: AudioBuffer,
+): Song {
     const filtered = raw
         .filter(n => n.midi >= MIDI_MIN && n.midi <= MIDI_MAX)
         .map(n => ({ ...n }))
@@ -61,7 +74,22 @@ export function buildSong(id: string, title: string, raw: SongNote[]): Song {
         minMidi = Math.min(minMidi, n.midi);
         maxMidi = Math.max(maxMidi, n.midi);
     }
-    return { id, title, notes, duration: end + 0.8, minMidi, maxMidi };
+    const baseDuration = end + 0.8;
+    const duration = originalAudioBuffer
+        ? Math.max(baseDuration, originalAudioBuffer.duration + shift + 0.35)
+        : baseDuration;
+
+    return {
+        id,
+        title,
+        notes,
+        duration,
+        minMidi,
+        maxMidi,
+        ...(originalAudioBuffer
+            ? { originalAudio: { buffer: originalAudioBuffer, timeOffset: shift } }
+            : {}),
+    };
 }
 
 export function parseMidiArrayBuffer(

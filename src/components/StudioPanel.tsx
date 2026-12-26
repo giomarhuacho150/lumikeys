@@ -1,4 +1,4 @@
-import { useEffect, type CSSProperties, type ReactNode } from "react";
+import { memo, useEffect, type CSSProperties, type ReactNode } from "react";
 import type { InstrumentId, LoadState } from "../audio/engine";
 import { midiManager, type MidiSnapshot } from "../input/webmidi";
 import {
@@ -8,16 +8,18 @@ import {
     type KeyMapMode,
 } from "../lib/keymap";
 import { formatTime } from "../lib/notes";
-import { player, type HandFilter } from "../player/player";
+import { player, type HandFilter, type SongAudioSource } from "../player/player";
 import type { Song } from "../player/song";
 import {
     BUILTIN_WALLPAPER_ORDER,
     WALLPAPER_PRESETS,
     type AdaptivePalette,
     type CameraView,
+    type ChassisStyle,
     type KeyboardRange,
     type WallpaperId,
 } from "../visual/themes";
+import type { WallpaperMediaKind } from "../visual/wallpaper";
 import { CloseIcon, LoopIcon, RefreshIcon, UploadIcon } from "./icons";
 import type { ActiveMenu } from "./TopBar";
 
@@ -25,6 +27,11 @@ const INSTRUMENTS: readonly [InstrumentId, string][] = [
     ["grand", "Grand"],
     ["felt", "Felt"],
     ["epiano", "Electric"],
+];
+
+const AUDIO_SOURCES: readonly [SongAudioSource, string][] = [
+    ["piano", "Piano"],
+    ["original", "Original"],
 ];
 
 const RANGES: readonly [KeyboardRange, string][] = [
@@ -44,6 +51,11 @@ const VIEWS: readonly [CameraView, string][] = [
     ["top", "Cenital"],
 ];
 
+const CHASSIS_STYLES: readonly [ChassisStyle, string][] = [
+    ["crystal", "Cristal"],
+    ["ebony", "Ébano"],
+];
+
 const LABELS: readonly [KeyLabelMode, string][] = [
     ["pc", "PC"],
     ["solfege", "Do-Re-Mi"],
@@ -61,6 +73,8 @@ interface Props {
     wallpaperId: WallpaperId;
     onSelectWallpaper: (id: WallpaperId) => void;
     hasCustomWallpaper: boolean;
+    customKind: WallpaperMediaKind | null;
+    wallpaperError: string | null;
     onPickCustomWallpaper: () => void;
     onClearCustomWallpaper: () => void;
     blurPx: number;
@@ -71,6 +85,9 @@ interface Props {
     instrument: InstrumentId;
     onInstrument: (id: InstrumentId) => void;
     audioLoadState: LoadState;
+    hasOriginalAudio: boolean;
+    audioSource: SongAudioSource;
+    onAudioSource: (source: SongAudioSource) => void;
     volume: number;
     onVolume: (volume: number) => void;
     sustain: boolean;
@@ -83,6 +100,8 @@ interface Props {
     onBaseOctave: (oct: number) => void;
     view: CameraView;
     onView: (view: CameraView) => void;
+    chassisStyle: ChassisStyle;
+    onChassisStyle: (style: ChassisStyle) => void;
     labelMode: KeyLabelMode;
     onLabelMode: (mode: KeyLabelMode) => void;
     showCombo: boolean;
@@ -100,9 +119,9 @@ function Field({ label, meta, children }: { label: string; meta?: string; childr
     return (
         <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-[var(--klem-ink-soft)]">{label}</span>
+                <span className="klem-label">{label}</span>
                 {meta && (
-                    <span className="font-mono text-[10px] tabular-nums text-[var(--klem-ink-muted)]">{meta}</span>
+                    <span className="text-[10.5px] font-medium tabular-nums text-white/70">{meta}</span>
                 )}
             </div>
             {children}
@@ -141,12 +160,14 @@ function Segmented<T extends string | number>({
     );
 }
 
-export function StudioPanel({
+export const StudioPanel = memo(function StudioPanel({
     activeMenu,
     onClose,
     wallpaperId,
     onSelectWallpaper,
     hasCustomWallpaper,
+    customKind,
+    wallpaperError,
     onPickCustomWallpaper,
     onClearCustomWallpaper,
     blurPx,
@@ -157,6 +178,9 @@ export function StudioPanel({
     instrument,
     onInstrument,
     audioLoadState,
+    hasOriginalAudio,
+    audioSource,
+    onAudioSource,
     volume,
     onVolume,
     sustain,
@@ -169,6 +193,8 @@ export function StudioPanel({
     onBaseOctave,
     view,
     onView,
+    chassisStyle,
+    onChassisStyle,
     labelMode,
     onLabelMode,
     showCombo,
@@ -209,6 +235,9 @@ export function StudioPanel({
             ? "all"
             : "";
 
+    const customActive = wallpaperId === "custom";
+    const customLabel = customKind === "gif" ? "Tu GIF" : customKind === "video" ? "Tu vídeo" : "Tu foto";
+
     const hasValidLoop = loopA !== null && loopB !== null && loopB - loopA >= 0.25;
 
     const widthClass =
@@ -229,11 +258,17 @@ export function StudioPanel({
                           : "Ajustes"
                 }
                 onPointerDown={e => e.stopPropagation()}
-                className={`klem-popover pointer-events-auto flex max-h-[calc(100dvh-84px)] flex-col overflow-hidden rounded-[16px] ${widthClass}`}
+                className={`klem-popover pointer-events-auto flex max-h-[calc(100dvh-84px)] flex-col overflow-hidden rounded-[22px] ${widthClass}`}
             >
                 {/* 1. SONIDO — Ultra-compact */}
                 {activeMenu === "sound" && (
                     <div className="space-y-3 p-3.5">
+                        {hasOriginalAudio && (
+                            <Field label="Audio">
+                                <Segmented value={audioSource} options={AUDIO_SOURCES} onChange={onAudioSource} />
+                            </Field>
+                        )}
+
                         <Field
                             label="Piano"
                             meta={
@@ -258,7 +293,7 @@ export function StudioPanel({
                         </Field>
 
                         <div className="flex items-center justify-between pt-0.5">
-                            <span className="text-[11.5px] font-medium text-[var(--klem-ink-soft)]">Sustain</span>
+                            <span className="klem-label">Sustain</span>
                             <button
                                 type="button"
                                 role="switch"
@@ -273,10 +308,10 @@ export function StudioPanel({
                     </div>
                 )}
 
-                {/* 2. FONDO — Zero subtitles, zero raw filenames */}
+                {/* 2. FONDO — presets, live GIF/video upload, blur & dim */}
                 {activeMenu === "wallpaper" && (
                     <div className="space-y-3 p-3.5">
-                        <div className="grid grid-cols-2 gap-2">
+                        <div className="klem-tray grid grid-cols-2 gap-1.5 p-1.5">
                             {BUILTIN_WALLPAPER_ORDER.map(id => {
                                 const spec = WALLPAPER_PRESETS[id];
                                 const active = wallpaperId === id;
@@ -286,24 +321,16 @@ export function StudioPanel({
                                         type="button"
                                         aria-pressed={active}
                                         onClick={() => onSelectWallpaper(id)}
-                                        className="flex cursor-pointer items-center gap-2.5 rounded-[11px] border px-2.5 py-2 text-left transition-colors"
-                                        style={{
-                                            background: active
-                                                ? "rgba(255, 255, 255, 0.085)"
-                                                : "rgba(5, 7, 13, 0.36)",
-                                            borderColor: active
-                                                ? `color-mix(in srgb, ${accent} 66%, rgba(255,255,255,0.22))`
-                                                : "rgba(255, 255, 255, 0.08)",
-                                        }}
+                                        className={`klem-tile flex cursor-pointer items-center gap-2.5 rounded-[13px] px-2.5 py-2 text-left ${active ? "is-active" : ""}`}
                                     >
                                         <span
-                                            className="h-7 w-7 shrink-0 rounded-[8px] border border-white/20"
+                                            className="h-7 w-7 shrink-0 rounded-full border border-white/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.35)]"
                                             style={{
                                                 background: `radial-gradient(circle at 72% 46%, ${spec.swatchC} 0%, ${spec.swatchB} 48%, ${spec.swatchA} 100%)`,
                                             }}
                                             aria-hidden="true"
                                         />
-                                        <span className="truncate text-[12px] font-medium text-[var(--klem-ink)]">
+                                        <span className={`truncate text-[12px] text-white ${active ? "font-semibold" : "font-medium"}`}>
                                             {spec.label}
                                         </span>
                                     </button>
@@ -312,63 +339,74 @@ export function StudioPanel({
                         </div>
 
                         <div className="flex items-center gap-2">
-                            <button
-                                type="button"
-                                onClick={onPickCustomWallpaper}
-                                className="klem-btn flex-1 !h-8 text-[11.5px]"
-                            >
+                            <button type="button" onClick={onPickCustomWallpaper} className="klem-cta flex-1">
                                 <UploadIcon width={12} height={12} />
-                                <span>Subir foto</span>
+                                <span>Subir imagen / GIF / vídeo</span>
                             </button>
 
                             {hasCustomWallpaper && (
-                                <div
-                                    className="flex h-8 items-center gap-1.5 rounded-[10px] border pl-2.5 pr-1 transition-all"
-                                    style={{
-                                        background:
-                                            wallpaperId === "custom"
-                                                ? `color-mix(in srgb, ${accent} 24%, rgba(255, 255, 255, 0.08))`
-                                                : "rgba(5, 7, 13, 0.36)",
-                                        borderColor:
-                                            wallpaperId === "custom"
-                                                ? `color-mix(in srgb, ${accent} 78%, #ffffff)`
-                                                : "rgba(255, 255, 255, 0.12)",
-                                        boxShadow:
-                                            wallpaperId === "custom"
-                                                ? `0 2px 10px color-mix(in srgb, ${accent} 24%, transparent), inset 0 1px 0 rgba(255,255,255,0.22)`
-                                                : undefined,
-                                    }}
-                                >
+                                <div className={`klem-tile flex h-8 items-center gap-1 rounded-full pl-3 pr-1 ${customActive ? "is-active" : ""}`}>
                                     <button
                                         type="button"
-                                        aria-pressed={wallpaperId === "custom"}
+                                        aria-pressed={customActive}
                                         onClick={() => onSelectWallpaper("custom")}
-                                        className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] font-medium"
-                                        style={{
-                                            color: wallpaperId === "custom" ? "#ffffff" : "var(--klem-ink-soft)",
-                                        }}
+                                        className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] font-medium text-white"
                                     >
                                         <span
                                             className="h-2 w-2 shrink-0 rounded-full"
                                             style={{
-                                                backgroundColor:
-                                                    wallpaperId === "custom" ? accent : "rgba(255, 255, 255, 0.28)",
+                                                backgroundColor: customActive ? "#ffffff" : "rgba(255, 255, 255, 0.4)",
+                                                boxShadow: customActive ? `0 0 8px ${accent}` : undefined,
                                             }}
                                             aria-hidden="true"
                                         />
-                                        <span>Tu foto</span>
+                                        <span>{customLabel}</span>
                                     </button>
                                     <button
                                         type="button"
                                         onClick={onClearCustomWallpaper}
-                                        aria-label="Quitar tu foto"
-                                        title="Quitar foto"
+                                        aria-label={`Quitar ${customLabel.toLowerCase()}`}
+                                        title="Quitar fondo"
                                         className="klem-btn-ghost h-6 w-6"
                                     >
                                         <CloseIcon width={11} height={11} />
                                     </button>
                                 </div>
                             )}
+                        </div>
+
+                        <p className="-mt-1 text-[10.5px] text-white/70">
+                            Imágenes, GIF, WebP, AVIF · MP4, WebM, MOV, MKV — máx. 50 MB
+                        </p>
+
+                        {wallpaperError && (
+                            <p role="alert" className="klem-inline-error">
+                                {wallpaperError}
+                            </p>
+                        )}
+
+                        <div className="flex items-center justify-between rounded-[13px] border border-white/20 bg-[rgba(10,18,28,0.20)] px-3 py-2">
+                            <span className="klem-label">Colores detectados</span>
+                            <div className="flex items-center gap-2">
+                                <span
+                                    className="h-3.5 w-3.5 rounded-full border border-white/50 transition-colors duration-150"
+                                    style={{
+                                        backgroundColor: palette.rightHex,
+                                        boxShadow: `0 0 10px ${palette.rightHex}b8`,
+                                    }}
+                                    title={`Primario (Mano derecha): ${palette.rightHex}`}
+                                    aria-label={`Color primario ${palette.rightHex}`}
+                                />
+                                <span
+                                    className="h-3.5 w-3.5 rounded-full border border-white/50 transition-colors duration-150"
+                                    style={{
+                                        backgroundColor: palette.leftHex,
+                                        boxShadow: `0 0 10px ${palette.leftHex}b8`,
+                                    }}
+                                    title={`Secundario (Mano izquierda): ${palette.leftHex}`}
+                                    aria-label={`Color secundario ${palette.leftHex}`}
+                                />
+                            </div>
                         </div>
 
                         <div className="grid grid-cols-2 gap-3 pt-0.5">
@@ -417,7 +455,7 @@ export function StudioPanel({
                                         <Segmented value={keyMapMode} options={KEYMAP_MODES} onChange={onKeyMapMode} />
                                     </div>
                                     {keyMapMode === "real" && (
-                                        <div className="flex h-[33px] items-center gap-1 rounded-[10px] border border-white/[0.09] bg-black/40 px-1.5">
+                                        <div className="flex h-[33px] items-center gap-1 rounded-2xl border border-white/20 bg-[rgba(10,18,28,0.20)] px-1.5">
                                             <button
                                                 type="button"
                                                 disabled={baseOctave <= MIN_BASE_OCTAVE}
@@ -427,7 +465,7 @@ export function StudioPanel({
                                             >
                                                 −
                                             </button>
-                                            <span className="w-5 text-center font-mono text-[10.5px] text-[var(--klem-ink)]">
+                                            <span className="w-5 text-center font-mono text-[10.5px] text-white">
                                                 C{baseOctave}
                                             </span>
                                             <button
@@ -456,9 +494,13 @@ export function StudioPanel({
                             <Field label="Cámara">
                                 <Segmented value={view} options={VIEWS} onChange={onView} />
                             </Field>
+
+                            <Field label="Carcasa">
+                                <Segmented value={chassisStyle} options={CHASSIS_STYLES} onChange={onChassisStyle} />
+                            </Field>
                         </div>
 
-                        <div className="space-y-3 border-t border-white/[0.08] pt-3 md:border-t-0 md:border-l md:pt-0 md:pl-4">
+                        <div className="space-y-3 border-t border-white/15 pt-3 md:border-t-0 md:border-l md:pt-0 md:pl-4">
                             <Field label="Velocidad" meta={`${rate}x`}>
                                 <div className="klem-seg grid-cols-5">
                                     {SPEEDS.map(sp => (
@@ -593,7 +635,7 @@ export function StudioPanel({
                             </Field>
 
                             <div className="flex items-center justify-between pt-0.5">
-                                <span className="text-[11px] font-medium text-[var(--klem-ink-soft)]">Racha</span>
+                                <span className="klem-label">Racha</span>
                                 <button
                                     type="button"
                                     role="switch"
@@ -611,4 +653,4 @@ export function StudioPanel({
             </aside>
         </div>
     );
-}
+});

@@ -185,10 +185,10 @@ void main() {
     );
 
     // Rich translucent glass body with jewel-deep optical side refraction walls
-    vec3 deepWall = vColor * mix(0.42, 0.52, isBlack);
-    vec3 bodyMid = mix(vColor, vCoreColor, 0.14 + 0.12 * (1.0 - ny));
-    float wallMask = smoothstep(0.36, 0.98, nx);
-    vec3 bodyCol = mix(bodyMid, deepWall, wallMask * 0.54) * tailEnergy;
+    vec3 deepWall = vColor * mix(0.36, 0.46, isBlack);
+    vec3 bodyMid = mix(vColor, vCoreColor, 0.12 + 0.11 * (1.0 - ny));
+    float wallMask = smoothstep(0.32, 0.96, nx);
+    vec3 bodyCol = mix(bodyMid, deepWall, wallMask * 0.58) * tailEnergy;
 
     // Gentle living silk shimmer flowing down toward the leading edge
     float flowWave = 0.93 + 0.07 * sin(p.y * 1.9 + uTime * 2.2 + seed * 6.2831);
@@ -204,29 +204,35 @@ void main() {
     float tipBloom = exp(-ny * ny * 7.5);
     float leadPower = 0.52 + activeBoost * 0.85;
 
-    // Sleek beveled glass highlights: crisp left-front ridge + razor-clean inner specular rim
-    float bevelX = ((p.x / halfSize.x) + 0.52) * 5.2;
-    float leftBevel = exp(-bevelX * bevelX) * (0.45 + 0.55 * tailEnergy) * 0.30;
-    float rimLine = smoothstep(-0.068, -0.006, d) * (1.0 - smoothstep(-0.006, aa, d));
-    float rimFade = 0.48 + 0.52 * (1.0 - smoothstep(0.55, 1.0, ny));
+    // Sleek beveled glass highlights: crisp left-front ridge + inset specular highlight + dark outer contrast rim
+    float bevelX = ((p.x / halfSize.x) + 0.50) * 5.4;
+    float leftBevel = exp(-bevelX * bevelX) * (0.45 + 0.55 * tailEnergy) * 0.28;
+    float innerRimLine = smoothstep(-0.092, -0.044, d) * (1.0 - smoothstep(-0.040, -0.018, d));
+    float outerDarkRim = smoothstep(-0.044, -0.012, d) * (1.0 - smoothstep(-0.002, aa, d));
+    float rimFade = 0.52 + 0.48 * (1.0 - smoothstep(0.55, 1.0, ny));
 
-    vec3 coreTint = mix(vColor, vCoreColor, 0.72);
-    vec3 incandescentTint = mix(vCoreColor, vec3(1.0, 0.99, 0.95), 0.76);
-    vec3 rimTint = mix(vCoreColor, vec3(1.0), 0.58);
+    vec3 coreTint = mix(vColor, vCoreColor, 0.68);
+    vec3 incandescentTint = mix(vCoreColor, vec3(1.0, 0.99, 0.95), 0.74);
+    vec3 rimTint = mix(vCoreColor, vec3(1.0), 0.54);
+    vec3 darkEdgeCol = mix(vec3(0.025, 0.045, 0.085), vColor * 0.18, 0.42);
 
     vec3 finalCol = bodyCol
-        + coreTint * (innerCore * (0.42 + activeBoost * 0.38) + tipBloom * leadPower * 0.42)
-        + incandescentTint * (tipCrescent * (0.55 + activeBoost * 0.72))
-        + rimTint * (rimLine * rimFade * (0.52 + activeBoost * 0.38) + leftBevel);
+        + coreTint * (innerCore * (0.40 + activeBoost * 0.36) + tipBloom * leadPower * 0.40)
+        + incandescentTint * (tipCrescent * (0.52 + activeBoost * 0.70))
+        + rimTint * (innerRimLine * rimFade * (0.48 + activeBoost * 0.36) + leftBevel);
+
+    // Subtle dark-edged contrast outline around perimeter so bars read crisply over bright suns & clouds
+    float edgeDarkAmt = outerDarkRim * (0.64 - activeBoost * 0.16) * (0.58 + 0.42 * tailAlpha);
+    finalCol = mix(finalCol, darkEdgeCol, clamp(edgeDarkAmt, 0.0, 0.72));
 
     // Hue-preserving soft HDR ceiling so stacked chords glow richly without harsh white clipping
     float m = max(finalCol.r, max(finalCol.g, finalCol.b));
     if (m > 0.001) {
-        finalCol *= (1.28 * (1.0 - exp(-m * 0.94))) / m;
+        finalCol *= (1.26 * (1.0 - exp(-m * 0.94))) / m;
     }
 
-    float alpha = (0.76 * tailAlpha + rimLine * 0.18 + tipBloom * 0.14 + activeBoost * 0.12) * shapeMask * vis;
-    gl_FragColor = vec4(finalCol, clamp(alpha, 0.0, 0.95));
+    float alpha = (0.84 * tailAlpha + innerRimLine * 0.14 + outerDarkRim * 0.24 + tipBloom * 0.12 + activeBoost * 0.10) * shapeMask * vis;
+    gl_FragColor = vec4(finalCol, clamp(alpha, 0.0, 0.97));
     #include <colorspace_fragment>
 }
 `;
@@ -328,8 +334,7 @@ export function createContactGlowMaterial(): THREE.ShaderMaterial {
 // ============================================================================
 
 const OPTICAL_PARTICLE_VERT = /* glsl */ `
-attribute vec3 aColor;
-attribute vec3 aCoreColor;
+attribute vec2 aPaletteMix; // x = secondary(0) -> primary(1) blend, y = highlight lift (0..1)
 attribute float aAlpha;
 attribute float aSize;
 attribute float aAge;   // 0..1 normalized lifetime
@@ -339,6 +344,10 @@ attribute float aSeed;
 uniform float uProjScale;
 uniform float uPixelRatio;
 uniform float uTime;
+uniform vec3 uColorLeft;
+uniform vec3 uColorLeftHi;
+uniform vec3 uColorRight;
+uniform vec3 uColorRightHi;
 
 varying vec3 vColor;
 varying vec3 vCoreColor;
@@ -349,8 +358,11 @@ varying float vTwinkle;
 varying vec4 vClipPos;
 
 void main() {
-    vColor = aColor;
-    vCoreColor = aCoreColor;
+    vec3 leftCol = mix(uColorLeft, uColorLeftHi, clamp(aPaletteMix.y, 0.0, 1.0));
+    vec3 rightCol = mix(uColorRight, uColorRightHi, clamp(aPaletteMix.y, 0.0, 1.0));
+    vec3 noteCol = mix(leftCol, rightCol, clamp(aPaletteMix.x, 0.0, 1.0));
+    vColor = noteCol;
+    vCoreColor = mix(noteCol, vec3(1.0), 0.42);
     vAlpha = aAlpha;
     vAge = aAge;
     vKind = aKind;
@@ -440,6 +452,10 @@ export function createOpticalParticleMaterial(): THREE.ShaderMaterial {
             uViewportHeight: { value: 900.0 },
             uTopFadeStartPx: { value: 58.0 },
             uTopFadeEndPx: { value: 132.0 },
+            uColorLeft: { value: new THREE.Color("#5bb8f5") },
+            uColorLeftHi: { value: new THREE.Color("#b3e2ff") },
+            uColorRight: { value: new THREE.Color("#f7a44c") },
+            uColorRightHi: { value: new THREE.Color("#ffdfb8") },
         },
         vertexShader: OPTICAL_PARTICLE_VERT,
         fragmentShader: OPTICAL_PARTICLE_FRAG,

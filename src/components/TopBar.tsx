@@ -1,6 +1,6 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import { formatTime } from "../lib/notes";
-import { player } from "../player/player";
+import { player, type SongAudioSource } from "../player/player";
 import type { Song } from "../player/song";
 import type { Piano3DScene } from "../visual/Piano3DScene";
 import type { AdaptivePalette } from "../visual/themes";
@@ -32,19 +32,17 @@ interface Props {
     playing: boolean;
     rate: number;
     learnMode: boolean;
+    hasOriginalAudio: boolean;
+    audioSource: SongAudioSource;
+    onAudioSource: (source: SongAudioSource) => void;
     loopA: number | null;
     loopB: number | null;
     loopEnabled: boolean;
-    showCombo: boolean;
-    hits: number;
-    combo: number;
-    maxCombo: number;
-    accuracy: number;
     scene: Piano3DScene | null;
     onCloseSong: () => void;
 }
 
-export function TopBar({
+export const TopBar = memo(function TopBar({
     zen,
     onEnterZen,
     songsOpen,
@@ -56,14 +54,12 @@ export function TopBar({
     playing,
     rate,
     learnMode,
+    hasOriginalAudio,
+    audioSource,
+    onAudioSource,
     loopA,
     loopB,
     loopEnabled,
-    showCombo,
-    hits,
-    combo,
-    maxCombo,
-    accuracy,
     scene,
     onCloseSong,
 }: Props) {
@@ -77,14 +73,30 @@ export function TopBar({
 
     useEffect(() => {
         if (!scene) return;
+        let lastPctPermille = -1;
+        let lastCurStr = "";
+        let lastDurStr = "";
         scene.onTime = time => {
             const currentSong = player.song;
             if (!currentSong) return;
-            const pct = Math.min(1, Math.max(0, time / currentSong.duration));
-            if (fillRef.current) fillRef.current.style.width = `${(pct * 100).toFixed(2)}%`;
-            if (thumbRef.current) thumbRef.current.style.left = `${(pct * 100).toFixed(2)}%`;
-            if (curTimeRef.current) curTimeRef.current.textContent = formatTime(time / player.rate);
-            if (durTimeRef.current) durTimeRef.current.textContent = formatTime(currentSong.duration / player.rate);
+            const dur = currentSong.duration;
+            const pct = dur > 0 ? Math.min(1, Math.max(0, time / dur)) : 0;
+            const pctPermille = Math.round(pct * 1000);
+            if (pctPermille !== lastPctPermille) {
+                lastPctPermille = pctPermille;
+                if (fillRef.current) fillRef.current.style.transform = `scaleX(${(pctPermille / 1000).toFixed(4)})`;
+                if (thumbRef.current) thumbRef.current.style.left = `${(pctPermille / 10).toFixed(1)}%`;
+            }
+            const curStr = formatTime(time / player.rate);
+            if (curStr !== lastCurStr) {
+                lastCurStr = curStr;
+                if (curTimeRef.current) curTimeRef.current.textContent = curStr;
+            }
+            const durStr = formatTime(dur / player.rate);
+            if (durStr !== lastDurStr) {
+                lastDurStr = durStr;
+                if (durTimeRef.current) durTimeRef.current.textContent = durStr;
+            }
         };
         return () => {
             scene.onTime = null;
@@ -93,14 +105,12 @@ export function TopBar({
 
     useEffect(() => {
         if (!song) return;
-        const pct = Math.min(1, Math.max(0, player.time / song.duration));
-        if (fillRef.current) fillRef.current.style.width = `${(pct * 100).toFixed(2)}%`;
-        if (thumbRef.current) thumbRef.current.style.left = `${(pct * 100).toFixed(2)}%`;
+        const pct = song.duration > 0 ? Math.min(1, Math.max(0, player.time / song.duration)) : 0;
+        if (fillRef.current) fillRef.current.style.transform = `scaleX(${pct.toFixed(4)})`;
+        if (thumbRef.current) thumbRef.current.style.left = `${(pct * 100).toFixed(1)}%`;
         if (curTimeRef.current) curTimeRef.current.textContent = formatTime(player.time / rate);
         if (durTimeRef.current) durTimeRef.current.textContent = formatTime(song.duration / rate);
     }, [song, rate]);
-
-    if (zen) return null;
 
     const seekFromClientX = (clientX: number) => {
         if (!song || !progressRef.current) return;
@@ -116,7 +126,9 @@ export function TopBar({
             <header className="pointer-events-none fixed inset-x-0 top-2.5 z-30 flex justify-center px-3">
             <nav
                 aria-label="Barra principal"
-                className="klem-bar pointer-events-auto flex h-[44px] max-w-[calc(100vw-20px)] items-center gap-2 rounded-[15px] px-2.5"
+                aria-hidden={zen || undefined}
+                inert={zen}
+                className={`klem-bar pointer-events-auto flex h-[44px] max-w-[calc(100vw-20px)] items-center gap-2 rounded-full pl-2 pr-1.5 ${zen ? "is-hidden" : ""}`}
             >
                 {/* Brand */}
                 <div className="flex shrink-0 items-center gap-2 pr-0.5">
@@ -128,14 +140,20 @@ export function TopBar({
                     </span>
                 </div>
 
+                {/* Crisp vertical divider right after the brand mark */}
+                <span className="h-4 w-px shrink-0 bg-white/20" aria-hidden="true" />
+
                 {/* Compact Inline Mini Player (only visible when a song is loaded) */}
                 {song && (
                     <>
-                        <span className="klem-divider hidden sm:block" aria-hidden="true" />
                         <div
                             role="region"
                             aria-label="Mini reproductor"
-                            className="klem-player-well min-w-0 max-w-[320px] sm:min-w-[228px]"
+                            className={`klem-player-well min-w-0 ${
+                                hasOriginalAudio
+                                    ? "max-w-[356px] sm:min-w-[238px]"
+                                    : "max-w-[320px] sm:min-w-[228px]"
+                            }`}
                         >
                             <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                                 <div className="flex items-center justify-between gap-2">
@@ -177,7 +195,7 @@ export function TopBar({
                                             window.addEventListener("pointerup", up);
                                         }}
                                     >
-                                        <div className="relative h-[3.5px] w-full rounded-full bg-white/[0.14]">
+                                        <div className="relative h-[3.5px] w-full rounded-full bg-white/20">
                                             {loopStartPct !== null && loopEndPct !== null && loopEndPct > loopStartPct && (
                                                 <div
                                                     className="pointer-events-none absolute inset-y-0 rounded-full"
@@ -190,13 +208,17 @@ export function TopBar({
                                             )}
                                             <div
                                                 ref={fillRef}
-                                                className="h-full rounded-full"
-                                                style={{ width: "0%", backgroundColor: accent }}
+                                                className="h-full w-full origin-left rounded-full will-change-transform"
+                                                style={{
+                                                    transform: "scaleX(0)",
+                                                    background: `linear-gradient(90deg, rgba(255,255,255,0.95), color-mix(in srgb, ${accent} 60%, #ffffff))`,
+                                                    boxShadow: `0 0 8px color-mix(in srgb, ${accent} 40%, transparent)`,
+                                                }}
                                             />
                                             <span
                                                 ref={thumbRef}
                                                 aria-hidden="true"
-                                                className="pointer-events-none absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-white bg-[var(--lumi-accent)] transition-transform duration-150 group-hover:scale-125"
+                                                className="pointer-events-none absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-[0_1px_4px_rgba(0,0,0,0.35)] transition-transform duration-150 group-hover:scale-125"
                                                 style={{ left: "0%" }}
                                             />
                                         </div>
@@ -237,6 +259,26 @@ export function TopBar({
                                     )}
                                 </button>
 
+                                {hasOriginalAudio && (
+                                    <button
+                                        type="button"
+                                        aria-pressed={audioSource === "original"}
+                                        onClick={() =>
+                                            onAudioSource(audioSource === "original" ? "piano" : "original")
+                                        }
+                                        title={
+                                            audioSource === "original"
+                                                ? "Audio: Pista original (clic para cambiar a Piano)"
+                                                : "Audio: Piano sintetizado (clic para cambiar a Original)"
+                                        }
+                                        className={`klem-btn !h-[1.68rem] !rounded-full !px-2 text-[10px] ${
+                                            audioSource === "original" ? "is-active" : ""
+                                        }`}
+                                    >
+                                        {audioSource === "original" ? "Orig" : "Piano"}
+                                    </button>
+                                )}
+
                                 <button
                                     type="button"
                                     aria-pressed={learnMode}
@@ -263,10 +305,9 @@ export function TopBar({
                                 </button>
                             </div>
                         </div>
+                        <span className="klem-divider" aria-hidden="true" />
                     </>
                 )}
-
-                <span className="klem-divider" aria-hidden="true" />
 
                 {/* Clean Single-Row Action Pills: Canciones · Sonido · Fondo · Ajustes */}
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -323,53 +364,15 @@ export function TopBar({
                     <button
                         type="button"
                         onClick={onEnterZen}
-                        aria-label="Modo Zen"
-                        title="Zen (Alt+H)"
-                        className="klem-btn-ghost h-7 w-7"
+                        aria-label="Ocultar barra (Alt+H)"
+                        title="Ocultar barra (Alt+H)"
+                        className="klem-btn-ghost ml-0.5 h-8 w-8"
                     >
                         <EyeOffIcon width={13} height={13} />
                     </button>
                 </div>
             </nav>
         </header>
-
-        {/* Tasteful calm smoked-glass combo/hits pill (upper-right, below top bar, never blocking piano) */}
-        {showCombo && song && hits > 0 && (
-            <div
-                role="status"
-                aria-live="polite"
-                aria-label={`Racha ${combo}, ${hits} aciertos, ${accuracy}% precisión`}
-                title={`Racha máx. ×${maxCombo}`}
-                className="klem-combo-pill pointer-events-none fixed right-3.5 top-[62px] z-20 flex h-[34px] items-center gap-2.5 rounded-full px-3"
-            >
-                <span
-                    key={combo > 0 ? `c-${combo}` : "c-0"}
-                    className={`font-mono text-[13.5px] font-semibold tracking-[-0.02em] tabular-nums ${combo > 0 ? "klem-combo-pop" : ""}`}
-                    style={{
-                        color: combo > 0 ? accent : "var(--klem-ink-muted)",
-                        textShadow:
-                            combo >= 15
-                                ? `0 0 12px color-mix(in srgb, ${accent} 48%, transparent)`
-                                : undefined,
-                    }}
-                >
-                    ×{combo}
-                </span>
-
-                <span className="klem-divider !h-3.5" aria-hidden="true" />
-
-                <span className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
-                    <span className="text-[var(--klem-ink-soft)]">
-                        {hits}{" "}
-                        <span className="text-[10px] font-normal text-[var(--klem-ink-muted)]">
-                            {hits === 1 ? "hit" : "hits"}
-                        </span>
-                    </span>
-                    <span className="text-[var(--klem-ink-muted)]">·</span>
-                    <span className="text-[var(--klem-ink-soft)]">{accuracy}%</span>
-                </span>
-            </div>
-        )}
     </>
     );
-}
+});

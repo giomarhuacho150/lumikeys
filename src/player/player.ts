@@ -1,5 +1,5 @@
 import * as Tone from 'tone';
-import { audio, LOOK_AHEAD } from '../audio/engine';
+import { audio, LOOK_AHEAD, type OriginalAudioHandle } from '../audio/engine';
 import type { Song, SongNote } from './song';
 
 type Listener = () => void;
@@ -16,6 +16,7 @@ export interface PracticeHitEvent {
 }
 export type PracticeHitHandler = (ev: PracticeHitEvent) => void;
 export type HandFilter = 'both' | 'left' | 'right';
+export type SongAudioSource = 'piano' | 'original';
 
 /** Ventana (en segundos de canción) para aceptar una pulsación ligeramente anticipada en Modo Aprender. */
 const EARLY_WINDOW = 0.28;
@@ -37,6 +38,7 @@ class SongPlayer {
   rate = 1;
   learnMode = false;
   handFilter: HandFilter = 'both';
+  audioSource: SongAudioSource = 'piano';
 
   /** Marcadores de bucle A-B (en segundos de canción). */
   loopA: number | null = null;
@@ -56,6 +58,8 @@ class SongPlayer {
   onPracticeHit: PracticeHitHandler | null = null;
 
   private part: Tone.Part<{ time: number; n: SongNote }> | null = null;
+  private originalHandle: OriginalAudioHandle | null = null;
+  private minPartNoteTime = -1;
   private listeners = new Set<Listener>();
   private cursor = 0;
   private cleared = new Set<number>();
@@ -87,6 +91,10 @@ class SongPlayer {
       this.loopB !== null &&
       this.loopB - this.loopA >= MIN_LOOP_SPAN
     );
+  }
+
+  get hasOriginalAudio(): boolean {
+    return Boolean(this.song?.originalAudio?.buffer);
   }
 
   matchesHand(hand: 0 | 1): boolean {
@@ -184,11 +192,187 @@ class SongPlayer {
   load(song: Song | null) {
     this.stop();
     this.song = song;
+    if (!song?.originalAudio?.buffer) {
+      this.audioSource = 'piano';
+    }
     this.resetPracticeStats();
     this.loopA = null;
     this.loopB = null;
     this.loopEnabled = false;
     this.reschedule(0);
+    this.emit();
+  }
+
+  private stopOriginalAudio(fadeOutSec = 0) {
+    const handle = this.originalHandle;
+    if (!handle) return;
+    this.originalHandle = null;
+    const { source, gain } = handle;
+
+    if (fadeOutSec > 0) {
+      const ctx = Tone.getContext().rawContext;
+      const now = ctx.currentTime;
+      try {
+        gain.gain.cancelScheduledValues(now);
+        gain.gain.setValueAtTime(gain.gain.value, now);
+        gain.gain.linearRampToValueAtTime(0, now + fadeOutSec);
+      } catch {
+        /* ignore */
+      }
+      source.onended = () => {
+        try {
+          source.disconnect();
+        } catch {
+          /* ignore */
+        }
+        try {
+          gain.disconnect();
+        } catch {
+          /* ignore */
+        }
+      };
+      try {
+        source.stop(now + fadeOutSec + 0.006);
+      } catch {
+        source.onended = null;
+        try {
+          source.disconnect();
+        } catch {
+          /* ignore */
+        }
+        try {
+          gain.disconnect();
+        } catch {
+          /* ignore */
+        }
+      }
+      return;
+    }
+
+    source.onended = null;
+    try {
+      source.stop();
+    } catch {
+      /* ya detenido */
+    }
+    try {
+      source.disconnect();
+    } catch {
+      /* ya desconectado */
+    }
+    try {
+      gain.disconnect();
+    } catch {
+      /* ya desconectado */
+    }
+  }
+
+  private startOriginalAudio(songTime: number, startCtxTime: number, fadeInSec = 0) {
+    this.stopOriginalAudio(0);
+    if (this.audioSource !== 'original' || this.waitingFor.size > 0) return;
+    const track = this.song?.originalAudio;
+    if (!track?.buffer) return;
+
+    const rate = this.rate;
+    const audioOffset = songTime - track.timeOffset;
+    if (audioOffset >= track.buffer.duration - 0.005) return;
+
+    const handle = audio.createOriginalBufferSource(track.buffer, rate);
+    const { source, gain } = handle;
+    source.onended = () => {
+      if (this.originalHandle === handle) {
+        this.originalHandle = null;
+      }
+      try {
+        source.disconnect();
+      } catch {
+        /* ignore */
+      }
+      try {
+        gain.disconnect();
+      } catch {
+        /* ignore */
+      }
+    };
+
+    try {
+      const actualStartCtx = audioOffset >= 0 ? startCtxTime : startCtxTime + -audioOffset / rate;
+      const bufferStart = Math.max(0, audioOffset);
+      if (fadeInSec > 0) {
+        gain.gain.setValueAtTime(0, actualStartCtx);
+        gain.gain.linearRampToValueAtTime(1, actualStartCtx + fadeInSec);
+      } else {
+        gain.gain.setValueAtTime(1, actualStartCtx);
+      }
+      source.start(actualStartCtx, bufferStart);
+      this.originalHandle = handle;
+    } catch {
+      try {
+        source.disconnect();
+      } catch {
+        /* ignore */
+      }
+      try {
+        gain.disconnect();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  private startTransportSynced(songTime: number) {
+    const rate = this.rate;
+    const startTime = Tone.now();
+    this.transport.start(startTime, songTime / rate);
+    if (this.audioSource === 'original' && this.hasOriginalAudio && this.waitingFor.size === 0) {
+      // En modo normal player.time resta LOOK_AHEAD, por lo que startTime (now) alinea 1:1 con los altavoces.
+      // En Modo Espera player.time no resta LOOK_AHEAD, así que alineamos con immediate().
+      const audioWhen = this.learnMode ? Tone.immediate() : startTime;
+      this.startOriginalAudio(songTime, audioWhen);
+    }
+  }
+
+  setAudioSource(source: SongAudioSource) {
+    const next: SongAudioSource = source === 'original' && !this.hasOriginalAudio ? 'piano' : source;
+    if (this.audioSource === next) return;
+    this.audioSource = next;
+
+    const isActivelyRunning =
+      this.playing && this.transport.state === 'started' && this.waitingFor.size === 0;
+
+    if (next === 'original') {
+      // Mantener el reloj maestro continuo: liberar voces activas del synth y arrancar Original alineado
+      this.minPartNoteTime = -1;
+      audio.stopScheduled(0.02);
+      if (isActivelyRunning) {
+        const ctxNow = Tone.immediate();
+        const leadSec = 0.005;
+        const songTimeAtStart = this.time + leadSec * this.rate;
+        this.startOriginalAudio(songTimeAtStart, ctxNow + leadSec, 0.015);
+      } else {
+        this.stopOriginalAudio(0);
+      }
+    } else {
+      // Volver a Piano sin pausar el reloj: fade-out suave de 20 ms en Original y retomar notas
+      this.stopOriginalAudio(0.02);
+      if (isActivelyRunning && !this.learnMode && this.song) {
+        const curTime = this.time;
+        const horizon = curTime + LOOK_AHEAD * this.rate;
+        this.minPartNoteTime = horizon;
+        const ctxNow = Tone.immediate();
+        const notes = this.song.notes;
+        const startIdx = this.firstIndexAtOrAfter(notes, curTime);
+        for (let i = startIdx; i < notes.length; i++) {
+          const n = notes[i];
+          if (n.time > horizon) break;
+          if (!this.matchesHand(n.hand)) continue;
+          const when = ctxNow + (n.time - curTime) / this.rate;
+          audio.playScheduled(n.midi, n.duration / this.rate, when, n.velocity);
+        }
+      } else {
+        this.minPartNoteTime = -1;
+      }
+    }
     this.emit();
   }
 
@@ -203,6 +387,7 @@ class SongPlayer {
   private reschedule(songTime: number) {
     this.part?.dispose();
     this.part = null;
+    this.minPartNoteTime = -1;
     const song = this.song;
     if (!song) return;
     const rate = this.rate;
@@ -210,8 +395,10 @@ class SongPlayer {
       .filter((n) => this.matchesHand(n.hand))
       .map((n) => ({ time: n.time / rate, n }));
     this.part = new Tone.Part((time, ev) => {
-      // En Modo Aprender el usuario toca las notas manualmente; no suenan automáticamente.
+      // En Modo Aprender el usuario toca las notas manualmente; en Audio Original silenciamos el synth automático.
       if (this.learnMode) return;
+      if (this.audioSource === 'original' && this.hasOriginalAudio) return;
+      if (ev.n.time <= this.minPartNoteTime) return;
       audio.playScheduled(ev.n.midi, ev.n.duration / rate, time, ev.n.velocity);
     }, events);
     this.part.start(0);
@@ -240,15 +427,18 @@ class SongPlayer {
       this.finishedRun = false;
       this.resetPracticeStats();
     }
+    let startSongTime = this.time;
     if (this.loopEnabled && this.hasValidLoop && this.loopA !== null && this.loopB !== null) {
-      if (this.time < this.loopA - 0.05 || this.time >= this.loopB - 0.05) {
+      if (startSongTime < this.loopA - 0.05 || startSongTime >= this.loopB - 0.05) {
         this.seek(this.loopA);
+        startSongTime = this.loopA;
       }
-    } else if (this.time >= this.song.duration - 0.05) {
+    } else if (startSongTime >= this.song.duration - 0.05) {
       this.seek(0);
+      startSongTime = 0;
     }
-    this.transport.start();
     this.playing = true;
+    this.startTransportSynced(startSongTime);
     this.emit();
   }
 
@@ -256,8 +446,10 @@ class SongPlayer {
     if (!this.playing && this.waitingFor.size === 0) return;
     this.transport.pause();
     this.playing = false;
+    this.minPartNoteTime = -1;
     this.waitingFor.clear();
     this.waitIdx = [];
+    this.stopOriginalAudio();
     audio.stopScheduled();
     this.emit();
   }
@@ -271,9 +463,11 @@ class SongPlayer {
     this.transport.stop();
     this.transport.seconds = 0;
     this.playing = false;
+    this.minPartNoteTime = -1;
     this.waitingFor.clear();
     this.waitIdx = [];
     this.finishedRun = markFinished;
+    this.stopOriginalAudio();
     if (this.song) audio.stopScheduled();
     this.resetWait(0);
     this.emit();
@@ -290,6 +484,8 @@ class SongPlayer {
     const wasPlaying = this.playing;
     const target = Math.max(0, Math.min(songTime, this.song.duration));
     if (wasPlaying) this.transport.pause();
+    this.minPartNoteTime = -1;
+    this.stopOriginalAudio();
     audio.stopScheduled();
     this.transport.seconds = target / this.rate;
     this.finishedRun = false;
@@ -299,7 +495,7 @@ class SongPlayer {
       this.clearPlayMatchesFrom(target);
     }
     this.resetWait(target);
-    if (wasPlaying) this.transport.start();
+    if (wasPlaying) this.startTransportSynced(target);
     this.emit();
   }
 
@@ -309,10 +505,11 @@ class SongPlayer {
     const wasStarted = this.transport.state === 'started';
     const wasWaiting = this.waitingFor.size > 0;
     if (wasStarted) this.transport.pause();
+    this.stopOriginalAudio();
     this.rate = rate;
     this.reschedule(songTime);
     // Si estaba esperando una tecla, el reloj debe permanecer detenido hasta acertar.
-    if (wasStarted && !wasWaiting) this.transport.start();
+    if (wasStarted && !wasWaiting) this.startTransportSynced(songTime);
     this.emit();
   }
 
@@ -322,11 +519,12 @@ class SongPlayer {
     const wasStarted = this.transport.state === 'started';
     const wasPlaying = this.playing;
     if (wasStarted) this.transport.pause();
+    this.stopOriginalAudio();
     audio.stopScheduled();
     this.handFilter = filter;
     this.clearPlayMatchesFrom(Math.max(0, songTime - PLAY_ALONG_WINDOW));
     this.reschedule(songTime);
-    if (wasPlaying) this.transport.start();
+    if (wasPlaying) this.startTransportSynced(songTime);
     this.emit();
   }
 
@@ -376,16 +574,20 @@ class SongPlayer {
 
   setLearnMode(on: boolean) {
     if (this.learnMode === on) return;
+    const curTime = this.time;
+    const wasStarted = this.transport.state === 'started';
+    if (wasStarted) this.transport.pause();
+    this.minPartNoteTime = -1;
+    this.stopOriginalAudio();
     this.learnMode = on;
     this.combo = 0;
-    const curTime = this.time;
     if (on) {
       audio.stopScheduled();
     }
     this.clearPlayMatchesFrom(Math.max(0, curTime - PLAY_ALONG_WINDOW));
     this.resetWait(curTime);
-    if (!on && this.playing && this.transport.state !== 'started') {
-      this.transport.start();
+    if (this.playing) {
+      this.startTransportSynced(curTime);
     }
     this.emit();
   }
@@ -417,7 +619,7 @@ class SongPlayer {
 
         if (chordComplete && this.playing) {
           void audio.unlock();
-          if (this.transport.state !== 'started') this.transport.start();
+          if (this.transport.state !== 'started') this.startTransportSynced(now);
         }
         this.emit();
       } else if (this.waitingFor.size > 0) {
@@ -515,6 +717,7 @@ class SongPlayer {
         if (pending.length) {
           // Congela por completo el reloj de la canción en el instante exacto del acorde.
           if (this.transport.state === 'started') this.transport.pause();
+          this.stopOriginalAudio();
           this.transport.seconds = t0 / this.rate;
           this.waitIdx = pending;
           this.waitGroupSize = group.length;

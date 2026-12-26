@@ -86,11 +86,11 @@ export const WALLPAPER_PRESETS: Record<BuiltinWallpaperId, WallpaperPresetSpec> 
         swatchB: "#4e3422",
         swatchC: "#c48440",
         fallbackPalette: {
-            leftHex: "#68b5f2",
-            leftHighlightHex: "#cceaff",
-            rightHex: "#f7ad48",
-            rightHighlightHex: "#ffe9c2",
-            accentHex: "#f5b152",
+            leftHex: "#7aa2f5",
+            leftHighlightHex: "#d6e4ff",
+            rightHex: "#f6c453",
+            rightHighlightHex: "#fff0c4",
+            accentHex: "#f4be4c",
             ambientHex: "#b89678",
             hudSurfaceRgb: "26, 21, 18",
             hudDeepRgb: "18, 14, 12",
@@ -117,11 +117,16 @@ export const WALLPAPER_PRESETS: Record<BuiltinWallpaperId, WallpaperPresetSpec> 
     },
 };
 
+export function getPresetPalette(id: BuiltinWallpaperId): AdaptivePalette {
+    return WALLPAPER_PRESETS[id].fallbackPalette;
+}
+
 export interface CompiledAdaptivePalette {
     left: THREE.Color;
     leftHighlight: THREE.Color;
     right: THREE.Color;
     rightHighlight: THREE.Color;
+    accent: THREE.Color;
     ambient: THREE.Color;
 }
 
@@ -131,6 +136,7 @@ export function createCompiledPalette(p: AdaptivePalette): CompiledAdaptivePalet
         leftHighlight: new THREE.Color(p.leftHighlightHex),
         right: new THREE.Color(p.rightHex),
         rightHighlight: new THREE.Color(p.rightHighlightHex),
+        accent: new THREE.Color(p.accentHex),
         ambient: new THREE.Color(p.ambientHex),
     };
 }
@@ -140,6 +146,7 @@ export function copyPaletteInto(target: CompiledAdaptivePalette, p: AdaptivePale
     target.leftHighlight.set(p.leftHighlightHex);
     target.right.set(p.rightHex);
     target.rightHighlight.set(p.rightHighlightHex);
+    target.accent.set(p.accentHex);
     target.ambient.set(p.ambientHex);
 }
 
@@ -152,19 +159,20 @@ export function lerpCompiledPalette(
     cur.leftHighlight.lerp(tgt.leftHighlight, alpha);
     cur.right.lerp(tgt.right, alpha);
     cur.rightHighlight.lerp(tgt.rightHighlight, alpha);
+    cur.accent.lerp(tgt.accent, alpha);
     cur.ambient.lerp(tgt.ambient, alpha);
 }
 
 // Pre-allocated scratch colors (zero runtime GC allocations)
 const _tmpLeft = new THREE.Color();
 const _tmpRight = new THREE.Color();
-const _warmCoreWhite = new THREE.Color("#fffcf5");
+const _pureCoreWhite = new THREE.Color("#ffffff");
 
 /**
  * Resuelve el color adaptativo de una nota a partir de la paleta extraída del fondo:
  * - En modo canción / aprendizaje (`hand` definido):
- *     - Mano izquierda (`hand === 1`): tono izquierdo/frío de la paleta
- *     - Mano derecha (`hand === 0`): tono derecho/cálido de la paleta
+ *     - Mano izquierda (`hand === 1`): tono secundario de la paleta
+ *     - Mano derecha (`hand === 0`): tono primario de la paleta
  * - En interpretación libre (`hand === undefined`):
  *     - Fundido continuo izquierda -> derecha según registro, con leve matiz armónico en acordes.
  */
@@ -178,10 +186,10 @@ export function resolveAdaptiveNoteColor(
     if (hand !== undefined) {
         if (hand === 1) {
             const reg = Math.max(0, Math.min(1, (midi - 28) / 40));
-            return out.copy(palette.left).lerp(palette.leftHighlight, reg * 0.34);
+            return out.copy(palette.left).lerp(palette.leftHighlight, reg * 0.22);
         }
         const reg = Math.max(0, Math.min(1, (midi - 54) / 40));
-        return out.copy(palette.right).lerp(palette.rightHighlight, reg * 0.32);
+        return out.copy(palette.right).lerp(palette.rightHighlight, reg * 0.22);
     }
 
     const rawT = Math.max(0, Math.min(1, (midi - 36) / (86 - 36)));
@@ -191,15 +199,15 @@ export function resolveAdaptiveNoteColor(
         s = Math.max(0, Math.min(1, s + Math.sin(midi * 2.0943951) * 0.06 * chordShimmer));
     }
 
-    _tmpLeft.copy(palette.left).lerp(palette.leftHighlight, Math.min(1, s * 0.42 + chordShimmer * 0.12));
-    _tmpRight.copy(palette.right).lerp(palette.rightHighlight, Math.min(1, Math.max(0, (s - 0.35) / 0.65) * 0.38));
+    _tmpLeft.copy(palette.left).lerp(palette.leftHighlight, Math.min(1, s * 0.24 + chordShimmer * 0.1));
+    _tmpRight.copy(palette.right).lerp(palette.rightHighlight, Math.min(1, Math.max(0, (s - 0.35) / 0.65) * 0.22));
 
     return out.copy(_tmpLeft).lerp(_tmpRight, s);
 }
 
-/** Núcleo óptico cálido-blanco tintado suavemente por la nota. */
+/** Núcleo óptico luminoso tintado suavemente por la nota sin amarillear tonos fríos. */
 export function resolveCoreColor(out: THREE.Color, noteColor: THREE.Color): THREE.Color {
-    return out.copy(noteColor).lerp(_warmCoreWhite, 0.56);
+    return out.copy(noteColor).lerp(_pureCoreWhite, 0.42);
 }
 
 export function resolveAdaptiveHex(
@@ -236,3 +244,9 @@ export const VIEW_LABEL: Record<CameraView, string> = {
 export function nextView(v: CameraView): CameraView {
     return VIEW_ORDER[(VIEW_ORDER.indexOf(v) + 1) % VIEW_ORDER.length];
 }
+
+// ---------------------------------------------------------------------------
+// Estilo de carcasa del piano 3D (Cristal acrílico / Ébano clásico)
+// ---------------------------------------------------------------------------
+export type ChassisStyle = "crystal" | "ebony";
+export const CHASSIS_STYLES: readonly ChassisStyle[] = ["crystal", "ebony"] as const;

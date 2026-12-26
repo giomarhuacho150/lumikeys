@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { createOpticalParticleMaterial } from "./shaders";
+import type { CompiledAdaptivePalette } from "./themes";
 
 // Rich pooled GPU Points buffer (zero per-frame GC allocations, locked 60 FPS)
 const MAX_PARTICLES = 6000;
@@ -10,6 +11,8 @@ const MAX_PARTICLES = 6000;
  *  (b) Dense fine & medium glowing embers with varied sizes, smooth organic curl-like lateral drift,
  *      upward air-drag deceleration, warm-white incandescent core shifting to adaptive note color,
  *      and smooth size taper all the way to zero.
+ *  Colors are driven live by GPU palette uniforms (`uColorLeft`, `uColorRight`, highlights) so switching
+ *  wallpapers or GIFs/videos re-tints all particles immediately.
  */
 export class OpticalParticles {
     readonly points: THREE.Points;
@@ -34,19 +37,14 @@ export class OpticalParticles {
     private alphaGain = new Float32Array(MAX_PARTICLES);
     private kind = new Float32Array(MAX_PARTICLES); // 0.0 = fine ember, 0.5 = medium bokeh ember, 1.0 = rising light mist plume
     private seed = new Float32Array(MAX_PARTICLES);
-    private colR = new Float32Array(MAX_PARTICLES);
-    private colG = new Float32Array(MAX_PARTICLES);
-    private colB = new Float32Array(MAX_PARTICLES);
-    private coreR = new Float32Array(MAX_PARTICLES);
-    private coreG = new Float32Array(MAX_PARTICLES);
-    private coreB = new Float32Array(MAX_PARTICLES);
+    private palMix = new Float32Array(MAX_PARTICLES);
+    private palLift = new Float32Array(MAX_PARTICLES);
 
     private cursor = 0;
     private climbScale = 1.0;
 
     private posAttr: THREE.BufferAttribute;
-    private colAttr: THREE.BufferAttribute;
-    private coreAttr: THREE.BufferAttribute;
+    private palMixAttr: THREE.BufferAttribute;
     private alphaAttr: THREE.BufferAttribute;
     private sizeAttr: THREE.BufferAttribute;
     private ageAttr: THREE.BufferAttribute;
@@ -56,8 +54,7 @@ export class OpticalParticles {
     constructor() {
         const geo = new THREE.BufferGeometry();
         this.posAttr = new THREE.BufferAttribute(new Float32Array(MAX_PARTICLES * 3), 3);
-        this.colAttr = new THREE.BufferAttribute(new Float32Array(MAX_PARTICLES * 3), 3);
-        this.coreAttr = new THREE.BufferAttribute(new Float32Array(MAX_PARTICLES * 3), 3);
+        this.palMixAttr = new THREE.BufferAttribute(new Float32Array(MAX_PARTICLES * 2), 2);
         this.alphaAttr = new THREE.BufferAttribute(new Float32Array(MAX_PARTICLES), 1);
         this.sizeAttr = new THREE.BufferAttribute(new Float32Array(MAX_PARTICLES), 1);
         this.ageAttr = new THREE.BufferAttribute(new Float32Array(MAX_PARTICLES), 1);
@@ -66,8 +63,7 @@ export class OpticalParticles {
 
         for (const a of [
             this.posAttr,
-            this.colAttr,
-            this.coreAttr,
+            this.palMixAttr,
             this.alphaAttr,
             this.sizeAttr,
             this.ageAttr,
@@ -78,8 +74,7 @@ export class OpticalParticles {
         }
 
         geo.setAttribute("position", this.posAttr);
-        geo.setAttribute("aColor", this.colAttr);
-        geo.setAttribute("aCoreColor", this.coreAttr);
+        geo.setAttribute("aPaletteMix", this.palMixAttr);
         geo.setAttribute("aAlpha", this.alphaAttr);
         geo.setAttribute("aSize", this.sizeAttr);
         geo.setAttribute("aAge", this.ageAttr);
@@ -95,6 +90,15 @@ export class OpticalParticles {
 
         this.age.fill(10);
         this.life.fill(1);
+    }
+
+    /** Updates GPU particle color uniforms immediately from the active adaptive wallpaper palette. */
+    setPalette(palette: CompiledAdaptivePalette) {
+        const u = this.mat.uniforms;
+        u.uColorLeft.value.copy(palette.left);
+        u.uColorLeftHi.value.copy(palette.leftHighlight);
+        u.uColorRight.value.copy(palette.right);
+        u.uColorRightHi.value.copy(palette.rightHighlight);
     }
 
     setViewportMetrics(
@@ -124,8 +128,8 @@ export class OpticalParticles {
         keyWidth: number,
         uy: number,
         uz: number,
-        color: THREE.Color,
-        coreColor: THREE.Color,
+        paletteMix: number,
+        paletteLift: number,
         strength: number,
         crowdScale: number,
     ) {
@@ -135,12 +139,12 @@ export class OpticalParticles {
         const emberCount = Math.max(16, Math.round((24 + clamped * 18) * (0.58 + 0.42 * cs)));
         for (let k = 0; k < emberCount; k++) {
             const pKind = k % 4 === 0 ? 0.5 : 0.0;
-            this.spawnOne(x, y, z, keyWidth, uy, uz, color, coreColor, clamped, cs, pKind, true);
+            this.spawnOne(x, y, z, keyWidth, uy, uz, paletteMix, paletteLift, clamped, cs, pKind, true);
         }
 
         const mistCount = Math.max(2, Math.round((4 + clamped * 2) * (0.55 + 0.45 * cs)));
         for (let m = 0; m < mistCount; m++) {
-            this.spawnOne(x, y, z, keyWidth, uy, uz, color, coreColor, clamped, cs, 1.0, true);
+            this.spawnOne(x, y, z, keyWidth, uy, uz, paletteMix, paletteLift, clamped, cs, 1.0, true);
         }
     }
 
@@ -154,13 +158,13 @@ export class OpticalParticles {
         keyWidth: number,
         uy: number,
         uz: number,
-        color: THREE.Color,
-        coreColor: THREE.Color,
+        paletteMix: number,
+        paletteLift: number,
         strength: number,
         crowdScale: number,
     ) {
         const pKind = Math.random() < 0.28 ? 0.5 : 0.0;
-        this.spawnOne(x, y, z, keyWidth, uy, uz, color, coreColor, strength, crowdScale, pKind, false);
+        this.spawnOne(x, y, z, keyWidth, uy, uz, paletteMix, paletteLift, strength, crowdScale, pKind, false);
     }
 
     /**
@@ -173,12 +177,12 @@ export class OpticalParticles {
         keyWidth: number,
         uy: number,
         uz: number,
-        color: THREE.Color,
-        coreColor: THREE.Color,
+        paletteMix: number,
+        paletteLift: number,
         strength: number,
         crowdScale: number,
     ) {
-        this.spawnOne(x, y, z, keyWidth, uy, uz, color, coreColor, strength, crowdScale, 1.0, false);
+        this.spawnOne(x, y, z, keyWidth, uy, uz, paletteMix, paletteLift, strength, crowdScale, 1.0, false);
     }
 
     private spawnOne(
@@ -188,8 +192,8 @@ export class OpticalParticles {
         keyWidth: number,
         uy: number,
         uz: number,
-        color: THREE.Color,
-        coreColor: THREE.Color,
+        paletteMix: number,
+        paletteLift: number,
         strength: number,
         crowdScale: number,
         pKind: number,
@@ -252,20 +256,15 @@ export class OpticalParticles {
         this.kind[i] = pKind;
         this.seed[i] = Math.random();
 
-        this.colR[i] = color.r;
-        this.colG[i] = color.g;
-        this.colB[i] = color.b;
-        this.coreR[i] = coreColor.r;
-        this.coreG[i] = coreColor.g;
-        this.coreB[i] = coreColor.b;
+        this.palMix[i] = paletteMix;
+        this.palLift[i] = paletteLift;
     }
 
     update(dt: number, time: number, uy: number, uz: number) {
         this.mat.uniforms.uTime.value = time;
 
         const pa = this.posAttr.array as Float32Array;
-        const ca = this.colAttr.array as Float32Array;
-        const ka = this.coreAttr.array as Float32Array;
+        const pma = this.palMixAttr.array as Float32Array;
         const aa = this.alphaAttr.array as Float32Array;
         const sa = this.sizeAttr.array as Float32Array;
         const aga = this.ageAttr.array as Float32Array;
@@ -314,13 +313,9 @@ export class OpticalParticles {
             pa[i3 + 1] = this.py[i];
             pa[i3 + 2] = this.pz[i];
 
-            ca[i3] = this.colR[i];
-            ca[i3 + 1] = this.colG[i];
-            ca[i3 + 2] = this.colB[i];
-
-            ka[i3] = this.coreR[i];
-            ka[i3 + 1] = this.coreG[i];
-            ka[i3 + 2] = this.coreB[i];
+            const i2 = i * 2;
+            pma[i2] = this.palMix[i];
+            pma[i2 + 1] = this.palLift[i];
 
             const fadeIn = p < (isMist ? 0.16 : 0.07) ? p / (isMist ? 0.16 : 0.07) : 1.0;
             const fadeOut = Math.pow(1.0 - p, isMist ? 1.45 : 1.55);
@@ -337,8 +332,7 @@ export class OpticalParticles {
         }
 
         this.posAttr.needsUpdate = true;
-        this.colAttr.needsUpdate = true;
-        this.coreAttr.needsUpdate = true;
+        this.palMixAttr.needsUpdate = true;
         this.alphaAttr.needsUpdate = true;
         this.sizeAttr.needsUpdate = true;
         this.ageAttr.needsUpdate = true;

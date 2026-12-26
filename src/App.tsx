@@ -1,12 +1,27 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
-import { audio, type InstrumentId } from "./audio/engine";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import * as Tone from "tone";
+import { audio, type InstrumentId, type LoadState } from "./audio/engine";
+import { ComboHud } from "./components/ComboHud";
 import { EyeIcon, UploadIcon } from "./components/icons";
+import { IntroOverlay } from "./components/IntroOverlay";
+import { LiveWallpaper } from "./components/LiveWallpaper";
 import { SongModal } from "./components/SongModal";
 import { StudioPanel } from "./components/StudioPanel";
 import { TopBar, type ActiveMenu } from "./components/TopBar";
 import { notes } from "./input/noteBus";
 import { useComputerKeyboard } from "./input/useComputerKeyboard";
 import { midiManager } from "./input/webmidi";
+import {
+    AUDIO_VIDEO_ACCEPT,
+    AudioTranscriptionError,
+    downloadSongAsMidi,
+    isAudioLikeFile,
+    transcribeAudioOrVideoFile,
+    type PianoProBackend,
+    type TranscriptionEngineChoice,
+    type TranscriptionSensitivity,
+    type TranscriptionStage,
+} from "./lib/audioToMidi";
 import {
     KEY_LABEL_ORDER,
     MAX_BASE_OCTAVE,
@@ -20,7 +35,7 @@ import {
 } from "./lib/keymap";
 import { computeLayout, noteName } from "./lib/notes";
 import { loadDemoSong } from "./player/demos";
-import { player } from "./player/player";
+import { player, type HandFilter, type SongAudioSource } from "./player/player";
 import { parseMidiFile, type Song } from "./player/song";
 import { parseVirtualPiano } from "./player/virtualPiano";
 import { INSTRUMENT_DECAY } from "./studio/genres";
@@ -30,17 +45,24 @@ import {
     KEYBOARD_RANGES,
     KEYBOARD_RANGE_BOUNDS,
     VIEW_ORDER,
-    WALLPAPER_PRESETS,
+    getPresetPalette,
     type AdaptivePalette,
     type CameraView,
+    type ChassisStyle,
     type KeyboardRange,
     type WallpaperId,
 } from "./visual/themes";
 import {
+    WALLPAPER_ACCEPT,
+    WALLPAPER_MAX_BYTES,
     buildWallpaperRender,
     clearCustomWallpaper,
+    isAnimatedWallpaperKind,
+    isSupportedWallpaperType,
     loadCustomWallpaper,
+    resolveWallpaperMime,
     saveCustomWallpaper,
+    wallpaperMediaKind,
 } from "./visual/wallpaper";
 
 function usePersisted<T extends string | number | boolean>(
@@ -84,6 +106,7 @@ function usePersisted<T extends string | number | boolean>(
 const isBool = (v: unknown): v is boolean => typeof v === "boolean";
 
 const isView = (v: unknown): v is CameraView => (VIEW_ORDER as readonly unknown[]).includes(v);
+const isChassisStyle = (v: unknown): v is ChassisStyle => v === "crystal" || v === "ebony";
 const isLabelMode = (v: unknown): v is KeyLabelMode => (KEY_LABEL_ORDER as readonly unknown[]).includes(v);
 const isWallpaperId = (v: unknown): v is WallpaperId =>
     v === "custom" || (BUILTIN_WALLPAPER_ORDER as readonly unknown[]).includes(v);
@@ -100,7 +123,48 @@ const isEditableElement = (el: EventTarget | null) => {
     return el.isContentEditable || el.tagName === "TEXTAREA" || el.tagName === "INPUT" || el.tagName === "SELECT";
 };
 
+interface PlayerUiSnapshot {
+    song: Song | null;
+    playing: boolean;
+    rate: number;
+    learnMode: boolean;
+    handFilter: HandFilter;
+    hasOriginalAudio: boolean;
+    audioSource: SongAudioSource;
+    loopA: number | null;
+    loopB: number | null;
+    loopEnabled: boolean;
+}
+
+function readPlayerUi(): PlayerUiSnapshot {
+    return {
+        song: player.song,
+        playing: player.playing,
+        rate: player.rate,
+        learnMode: player.learnMode,
+        handFilter: player.handFilter,
+        hasOriginalAudio: player.hasOriginalAudio,
+        audioSource: player.audioSource,
+        loopA: player.loopA,
+        loopB: player.loopB,
+        loopEnabled: player.loopEnabled,
+    };
+}
+
+interface AudioUiSnapshot {
+    sustain: boolean;
+    loadState: LoadState;
+}
+
+function readAudioUi(): AudioUiSnapshot {
+    return {
+        sustain: audio.sustain,
+        loadState: audio.loadState,
+    };
+}
+
 export default function App() {
+    const [introPhase, setIntroPhase] = useState<"visible" | "exiting" | "dismissed">("visible");
     const [songsOpen, setSongsOpen] = useState(false);
     const [activeMenu, setActiveMenu] = useState<ActiveMenu>(null);
     const [zen, setZen] = useState(false);
@@ -111,14 +175,35 @@ export default function App() {
     const [blurPx, setBlurPx] = usePersisted<number>("wallpaperBlur", 22, isBlur);
     const [dimAmount, setDimAmount] = usePersisted<number>("wallpaperDim", 0.36, isDim);
     const [customBlob, setCustomBlob] = useState<Blob | null>(null);
+    const [customMime, setCustomMime] = useState<string | null>(null);
+    const [customName, setCustomName] = useState<string>("");
+    const [liveUrl, setLiveUrl] = useState<string | null>(null);
+    const [wallpaperError, setWallpaperError] = useState<string | null>(null);
     const [customLoaded, setCustomLoaded] = useState(false);
-    const [palette, setPalette] = useState<AdaptivePalette>(() => WALLPAPER_PRESETS["dusk-window"].fallbackPalette);
+    const [customPalette, setCustomPalette] = useState<AdaptivePalette | null>(null);
+
+    const palette = useMemo<AdaptivePalette>(() => {
+        if (wallpaperId === "custom") {
+            return customPalette ?? getPresetPalette("dusk-window");
+        }
+        return getPresetPalette(wallpaperId);
+    }, [wallpaperId, customPalette]);
+
+    const [extractedSongs, setExtractedSongs] = useState<Song[]>([]);
+    const [audioEngine, setAudioEngine] = useState<TranscriptionEngineChoice>("piano-pro");
+    const [audioSensitivity, setAudioSensitivity] = useState<TranscriptionSensitivity>("medium");
+    const [audioAnalyzing, setAudioAnalyzing] = useState(false);
+    const [audioStage, setAudioStage] = useState<TranscriptionStage>("downloading-model");
+    const [audioProgress, setAudioProgress] = useState(0);
+    const [audioBackend, setAudioBackend] = useState<PianoProBackend | null>(null);
+    const [audioError, setAudioError] = useState<string | null>(null);
 
     const [keyboardRange, setKeyboardRange] = usePersisted<KeyboardRange>("keyRange", 61, isRange, undefined, true);
     const [keyMapMode, setKeyMapMode] = usePersisted<KeyMapMode>("keyMapMode", "max", isKeyMapMode);
     const [baseOctave, setBaseOctave] = usePersisted<number>("baseOctave", 3, isOctave);
     const [labelMode, setLabelMode] = usePersisted<KeyLabelMode>("labelMode", "pc", isLabelMode);
     const [view, setView] = usePersisted<CameraView>("view3d", "studio", isView, migrateView);
+    const [chassisStyle, setChassisStyle] = usePersisted<ChassisStyle>("chassisStyle", "crystal", isChassisStyle);
     const [showCombo, setShowCombo] = usePersisted<boolean>("showCombo", true, isBool);
     const [pcLabels, setPcLabels] = useState<Record<string, string>>(() => fallbackLabels());
     const [dragging, setDragging] = useState(false);
@@ -127,17 +212,85 @@ export default function App() {
 
     const hostRef = useRef<HTMLDivElement>(null);
     const midiFileRef = useRef<HTMLInputElement>(null);
+    const audioFileRef = useRef<HTMLInputElement>(null);
     const bgFileRef = useRef<HTMLInputElement>(null);
     const renderGenRef = useRef(0);
-    const initRef = useRef({ view, labelMode, palette });
+    const audioJobRef = useRef(0);
+    const wallpaperIdRef = useRef(wallpaperId);
+    wallpaperIdRef.current = wallpaperId;
+    const songsOpenRef = useRef(songsOpen);
+    songsOpenRef.current = songsOpen;
+    const volumeRef = useRef(volume);
+    volumeRef.current = volume;
+    const initRef = useRef({ view, chassisStyle, labelMode, palette });
+
+    const introBlocking = introPhase === "visible";
+    const introMounted = introPhase !== "dismissed";
 
     const midi = useSyncExternalStore(midiManager.subscribe, midiManager.getSnapshot);
-    const [, bump] = useReducer((x: number) => x + 1, 0);
-    useEffect(() => player.subscribe(() => bump()), []);
-    useEffect(() => audio.subscribe(() => bump()), []);
+    const [playerUi, setPlayerUi] = useState<PlayerUiSnapshot>(readPlayerUi);
+    const [audioUi, setAudioUi] = useState<AudioUiSnapshot>(readAudioUi);
+    useEffect(() => {
+        const syncPlayer = () => {
+            const next = readPlayerUi();
+            setPlayerUi(prev =>
+                prev.song === next.song &&
+                prev.playing === next.playing &&
+                prev.rate === next.rate &&
+                prev.learnMode === next.learnMode &&
+                prev.handFilter === next.handFilter &&
+                prev.hasOriginalAudio === next.hasOriginalAudio &&
+                prev.audioSource === next.audioSource &&
+                prev.loopA === next.loopA &&
+                prev.loopB === next.loopB &&
+                prev.loopEnabled === next.loopEnabled
+                    ? prev
+                    : next,
+            );
+        };
+        return player.subscribe(syncPlayer);
+    }, []);
+    useEffect(() => {
+        const syncAudio = () => {
+            const next = readAudioUi();
+            setAudioUi(prev =>
+                prev.sustain === next.sustain && prev.loadState === next.loadState ? prev : next,
+            );
+        };
+        return audio.subscribe(syncAudio);
+    }, []);
 
     // Preserve physical KeyboardEvent.code mapping (MAX 61-key default or Real 2-octave) + Space sustain
-    useComputerKeyboard(keyMapMode, baseOctave, setBaseOctave);
+    // Ignored while the welcome intro overlay is visible so accidental typing cannot trigger hidden notes.
+    useComputerKeyboard(keyMapMode, baseOctave, setBaseOctave, !introBlocking);
+
+    const handleEnterIntro = useCallback(() => {
+        setIntroPhase(prev => (prev === "visible" ? "exiting" : prev));
+        scene?.triggerWakeUpWave();
+        void (async () => {
+            try {
+                await audio.unlock();
+                if (volumeRef.current > 0 && audio.isRunning) {
+                    const start = Tone.now() + 0.02;
+                    const shimmer = [
+                        { midi: 72, vel: 0.22 }, // C5
+                        { midi: 76, vel: 0.2 }, // E5
+                        { midi: 79, vel: 0.18 }, // G5
+                    ];
+                    for (let i = 0; i < shimmer.length; i++) {
+                        const note = shimmer[i];
+                        audio.playScheduled(note.midi, 1.25, start + i * 0.065, note.vel);
+                    }
+                }
+            } catch {
+                /* never block entry if Web Audio unlock fails */
+            }
+        })();
+    }, [scene]);
+
+    const handleIntroExited = useCallback(() => {
+        setIntroPhase("dismissed");
+    }, []);
 
     useEffect(() => audio.setInstrument(instrument), [instrument]);
     useEffect(() => audio.setVolume(volume), [volume]);
@@ -149,6 +302,8 @@ export default function App() {
             if (cancelled) return;
             if (stored) {
                 setCustomBlob(stored.blob);
+                setCustomMime(stored.mimeType);
+                setCustomName(stored.name);
             } else if (wallpaperId === "custom") {
                 setWallpaperId("dusk-window");
             }
@@ -158,6 +313,23 @@ export default function App() {
             cancelled = true;
         };
     }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+    // All custom uploads (static image, GIF/WebP/AVIF/APNG, looping video) render live in the DOM behind the transparent WebGL canvas:
+    // images/GIFs via <img> (object-cover w-full h-full) and videos via <video autoPlay loop muted playsInline>.
+    const customKind = customBlob ? wallpaperMediaKind(customMime ?? customBlob.type, customName) : null;
+    const liveKind = wallpaperId === "custom" && customKind ? customKind : null;
+    const liveBlob = liveKind ? customBlob : null;
+
+    // One object URL per live Blob; revoked cleanly on change/unmount (StrictMode-safe)
+    useEffect(() => {
+        if (!liveBlob) {
+            setLiveUrl(null);
+            return;
+        }
+        const url = URL.createObjectURL(liveBlob);
+        setLiveUrl(url);
+        return () => URL.revokeObjectURL(url);
+    }, [liveBlob]);
 
     // Sync Klementine smoked-glass HUD CSS tokens smoothly with auto-extracted wallpaper palette
     useEffect(() => {
@@ -174,16 +346,63 @@ export default function App() {
         if (wallpaperId === "custom" && !customLoaded) return;
 
         const gen = ++renderGenRef.current;
+        if (liveKind) {
+            // Live GIF/video: hide the opaque backdrop quad; extracted custom palette applies immediately
+            scene.setLiveBackdrop(true);
+            return;
+        }
+        scene.setLiveBackdrop(false);
         const timer = window.setTimeout(() => {
             void buildWallpaperRender(wallpaperId, blurPx, dimAmount, customBlob).then(rendered => {
                 if (gen !== renderGenRef.current) return;
-                setPalette(rendered.palette);
                 scene.setWallpaper(rendered.canvas, rendered.palette, rendered.aspect);
             });
         }, 35);
 
         return () => window.clearTimeout(timer);
-    }, [scene, wallpaperId, blurPx, dimAmount, customBlob, customLoaded]);
+    }, [scene, wallpaperId, blurPx, dimAmount, customBlob, customLoaded, liveKind]);
+
+    const handleLivePalette = useCallback(
+        (p: AdaptivePalette) => {
+            setCustomPalette(p);
+            if (wallpaperIdRef.current === "custom") {
+                scene?.setAdaptivePalette(p);
+            }
+        },
+        [scene],
+    );
+
+    const handleSelectWallpaper = useCallback(
+        (id: WallpaperId) => {
+            setWallpaperId(id);
+            if (!scene) return;
+            if (id === "custom") {
+                if (customPalette) scene.setAdaptivePalette(customPalette);
+            } else {
+                scene.resetPresetPalette(getPresetPalette(id));
+            }
+        },
+        [scene, customPalette, setWallpaperId],
+    );
+
+    // Keep 3D scene strictly synchronized with the active preset or custom-extracted palette on every switch
+    useEffect(() => {
+        if (!scene) return;
+        if (wallpaperId === "custom") {
+            scene.setAdaptivePalette(palette);
+        } else {
+            scene.resetPresetPalette(palette);
+        }
+    }, [scene, wallpaperId, palette]);
+
+    // Clear stale inline feedback once the relevant popover/modal closes
+    useEffect(() => {
+        if (activeMenu !== "wallpaper") setWallpaperError(null);
+    }, [activeMenu]);
+
+    useEffect(() => {
+        if (!songsOpen) setAudioError(null);
+    }, [songsOpen]);
 
     // Keyboard layout + MIDI auto-scan + AudioContext unlock
     useEffect(() => {
@@ -201,13 +420,22 @@ export default function App() {
         };
     }, []);
 
-    // Zen mode shortcut: Alt+H (keeps bare KeyH free for G5 in MAX keyboard mapping) and Tab
+    // Hide-HUD recording mode shortcuts: Alt+H / F9 / Tab toggle, Esc restores.
+    // Bare KeyH is a playable key (G5 in MAX, unused but reserved in REAL), and useComputerKeyboard ignores any
+    // Alt-modified key, so Alt+H can never trigger a note. F9 / Tab / Escape are not in src/lib/keymap.ts.
     useEffect(() => {
         const onKeyDown = (e: KeyboardEvent) => {
-            if (songsOpen || isEditableElement(e.target)) return;
+            if (introBlocking || songsOpen || isEditableElement(e.target)) return;
+            if (zen && e.code === "Escape") {
+                e.preventDefault();
+                setZen(false);
+                return;
+            }
+            if (e.repeat) return;
             const isAltH = e.code === "KeyH" && e.altKey && !e.ctrlKey && !e.metaKey;
-            const isTab = e.code === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey;
-            if (isAltH || isTab) {
+            const isF9 = e.code === "F9" && !e.ctrlKey && !e.metaKey && !e.altKey;
+            const isTab = e.code === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey && activeMenu === null;
+            if (isAltH || isF9 || isTab) {
                 e.preventDefault();
                 setZen(prev => {
                     const next = !prev;
@@ -218,7 +446,7 @@ export default function App() {
         };
         window.addEventListener("keydown", onKeyDown);
         return () => window.removeEventListener("keydown", onKeyDown);
-    }, [songsOpen]);
+    }, [introBlocking, songsOpen, zen, activeMenu]);
 
     const rangeBounds = KEYBOARD_RANGE_BOUNDS[keyboardRange];
     const layout = useMemo(() => computeLayout(rangeBounds.lo, rangeBounds.hi), [rangeBounds.lo, rangeBounds.hi]);
@@ -240,6 +468,7 @@ export default function App() {
     useEffect(() => {
         const s = new Piano3DScene(hostRef.current!, initialLayoutRef.current, {
             view: initRef.current.view,
+            chassisStyle: initRef.current.chassisStyle,
             initialPalette: initRef.current.palette,
             showLabels: initRef.current.labelMode !== "off",
         });
@@ -253,8 +482,10 @@ export default function App() {
 
     useEffect(() => scene?.setLayout(layout), [scene, layout]);
     useEffect(() => scene?.setView(view), [scene, view]);
+    useEffect(() => scene?.setChassisStyle(chassisStyle), [scene, chassisStyle]);
     useEffect(() => scene?.setHudReservedPx(zen ? 8 : 62), [scene, zen]);
     useEffect(() => scene?.setComboFeedbackEnabled(showCombo), [scene, showCombo]);
+    useEffect(() => scene?.setTranscribing(audioAnalyzing), [scene, audioAnalyzing]);
     useEffect(() => {
         if (!scene) return;
         scene.setLabels(keyLabels);
@@ -308,24 +539,126 @@ export default function App() {
         [loadSong, showError],
     );
 
-    const handleImageUpload = useCallback(
+    const handleAudioVideoFile = useCallback(
         async (file: File | undefined | null) => {
             if (!file) return;
-            if (!file.type.startsWith("image/")) {
-                showError("Selecciona un archivo de imagen válido (JPG, PNG, WebP).");
+            const jobId = ++audioJobRef.current;
+            setAudioAnalyzing(true);
+            setAudioStage(audioEngine === "piano-pro" ? "downloading-model" : "loading-ai");
+            setAudioProgress(0);
+            setAudioError(null);
+            try {
+                const res = await transcribeAudioOrVideoFile(file, {
+                    engine: audioEngine,
+                    sensitivity: audioSensitivity,
+                    onProgress: (p, stage, backend) => {
+                        if (jobId !== audioJobRef.current) return;
+                        if (stage) setAudioStage(stage);
+                        if (backend) setAudioBackend(backend);
+                        setAudioProgress(p);
+                    },
+                });
+                if (jobId !== audioJobRef.current) return;
+                if (res.backend) setAudioBackend(res.backend);
+                setExtractedSongs(prev => {
+                    const evicted = prev.slice(7);
+                    for (const old of evicted) {
+                        if (old.id !== player.song?.id) {
+                            old.originalAudio = undefined;
+                        }
+                    }
+                    return [res.song, ...prev.slice(0, 7)];
+                });
+                const keepWait = player.learnMode;
+                loadSong(res.song);
+                player.setLearnMode(keepWait);
+                setError(null);
+                setSongsOpen(false);
+                await audio.unlock();
+                await player.play();
+            } catch (e) {
+                if (jobId !== audioJobRef.current) return;
+                const msg =
+                    e instanceof AudioTranscriptionError
+                        ? e.message
+                        : "No se pudo analizar el audio de este archivo. Comprueba que tenga pista de audio compatible.";
+                setAudioError(msg);
+                if (!songsOpenRef.current) showError(msg);
+            } finally {
+                if (jobId === audioJobRef.current) {
+                    setAudioAnalyzing(false);
+                    setAudioStage("downloading-model");
+                    setAudioProgress(0);
+                }
+            }
+        },
+        [audioEngine, audioSensitivity, loadSong, showError],
+    );
+
+    const handleSelectExtractedSong = useCallback(
+        async (song: Song, withWait: boolean) => {
+            loadSong(song);
+            player.setLearnMode(withWait);
+            setError(null);
+            await audio.unlock();
+            await player.play();
+        },
+        [loadSong],
+    );
+
+    const handleRemoveExtractedSong = useCallback(
+        (songId: string) => {
+            if (player.song?.id === songId) {
+                player.setLearnMode(false);
+                loadSong(null);
+            }
+            setExtractedSongs(prev => {
+                const target = prev.find(s => s.id === songId);
+                if (target) {
+                    target.originalAudio = undefined;
+                }
+                return prev.filter(s => s.id !== songId);
+            });
+        },
+        [loadSong],
+    );
+
+    const handleWallpaperUpload = useCallback(
+        async (file: File | undefined | null) => {
+            if (!file) return;
+            const fail = (msg: string) => {
+                setWallpaperError(msg);
+                if (activeMenu !== "wallpaper") showError(msg);
+            };
+            const mime = resolveWallpaperMime(file);
+            if (!isSupportedWallpaperType(mime, file.name)) {
+                fail("Formato no compatible. Usa imágenes (JPG, PNG, WebP, AVIF, GIF) o vídeo (MP4, WebM, MOV, MKV).");
+                return;
+            }
+            if (file.size > WALLPAPER_MAX_BYTES) {
+                fail(`El archivo pesa ${(file.size / 1048576).toFixed(1)} MB — el máximo es 50 MB.`);
                 return;
             }
             const stored = await saveCustomWallpaper(file);
+            // Animated GIF/video default to razor-sharp (0 px blur) for TikTok/Reels recordings
+            if (isAnimatedWallpaperKind(wallpaperMediaKind(stored.mimeType, stored.name))) setBlurPx(0);
+            setCustomPalette(null);
             setCustomBlob(stored.blob);
+            setCustomMime(stored.mimeType);
+            setCustomName(stored.name);
             setWallpaperId("custom");
+            setWallpaperError(null);
             setError(null);
         },
-        [setWallpaperId, showError],
+        [activeMenu, setBlurPx, setWallpaperId, showError],
     );
 
     const handleClearCustomWallpaper = useCallback(() => {
         void clearCustomWallpaper();
+        setCustomPalette(null);
         setCustomBlob(null);
+        setCustomMime(null);
+        setCustomName("");
         if (wallpaperId === "custom") setWallpaperId("dusk-window");
     }, [wallpaperId, setWallpaperId]);
 
@@ -354,6 +687,87 @@ export default function App() {
     const handleSustain = useCallback(() => {
         audio.setSustain(!audio.sustain);
     }, []);
+
+    const activeMenuRef = useRef(activeMenu);
+    activeMenuRef.current = activeMenu;
+
+    const handleLiveWallpaperError = useCallback(
+        (failedKind: "image" | "gif" | "video") => {
+            const msg =
+                failedKind === "video"
+                    ? "Este formato o códec de vídeo no es compatible con tu navegador. Prueba con MP4 (H.264), WebM o GIF."
+                    : "No se pudo cargar la imagen seleccionada. Prueba con JPG, PNG, WebP o GIF.";
+            setWallpaperError(msg);
+            if (activeMenuRef.current !== "wallpaper") showError(msg);
+            void clearCustomWallpaper();
+            setCustomPalette(null);
+            setCustomBlob(null);
+            setCustomMime(null);
+            setCustomName("");
+            setWallpaperId("dusk-window");
+        },
+        [setWallpaperId, showError],
+    );
+
+    const handleEnterZen = useCallback(() => {
+        setActiveMenu(null);
+        setSongsOpen(false);
+        setZen(true);
+    }, []);
+
+    const handleOpenSongs = useCallback(() => {
+        setActiveMenu(null);
+        setSongsOpen(v => !v);
+    }, []);
+
+    const handleToggleMenu = useCallback((menu: Exclude<ActiveMenu, null>) => {
+        setSongsOpen(false);
+        setActiveMenu(cur => (cur === menu ? null : menu));
+    }, []);
+
+    const handleCloseMenu = useCallback(() => setActiveMenu(null), []);
+    const handleCloseSongs = useCallback(() => setSongsOpen(false), []);
+    const handleAudioSource = useCallback((src: SongAudioSource) => player.setAudioSource(src), []);
+    const handleCloseSong = useCallback(() => {
+        player.setLearnMode(false);
+        loadSong(null);
+    }, [loadSong]);
+    const handlePickCustomWallpaper = useCallback(() => bgFileRef.current?.click(), []);
+    const handlePickMidiFile = useCallback(() => midiFileRef.current?.click(), []);
+    const handlePickAudioVideoFile = useCallback(() => audioFileRef.current?.click(), []);
+    const handleToggleCombo = useCallback(() => setShowCombo(v => !v), [setShowCombo]);
+    const handleToggleLearnMode = useCallback(() => player.toggleLearnMode(), []);
+    const handleDownloadMidi = useCallback((s: Song) => downloadSongAsMidi(s), []);
+    const handleSelectDemoCb = useCallback(
+        (id: string, withWait: boolean) => {
+            void handleSelectDemo(id, withWait);
+        },
+        [handleSelectDemo],
+    );
+    const handleSelectExtractedCb = useCallback(
+        (s: Song, withWait: boolean) => {
+            void handleSelectExtractedSong(s, withWait);
+        },
+        [handleSelectExtractedSong],
+    );
+    const handleDropMidiCb = useCallback(
+        (file: File) => {
+            void handleMidiFile(file);
+        },
+        [handleMidiFile],
+    );
+    const handleDropAudioVideoCb = useCallback(
+        (file: File) => {
+            void handleAudioVideoFile(file);
+        },
+        [handleAudioVideoFile],
+    );
+    const handleSubmitVirtualPianoCb = useCallback(
+        (notation: string, withWait: boolean) => {
+            void handleVirtualPiano(notation, withWait);
+        },
+        [handleVirtualPiano],
+    );
 
     // Full-screen Drag & Drop for .mid files (and images!)
     useEffect(() => {
@@ -388,9 +802,19 @@ export default function App() {
                 void handleMidiFile(midiFile);
                 return;
             }
-            const imgFile = files.find(x => x.type.startsWith("image/"));
-            if (imgFile) {
-                void handleImageUpload(imgFile);
+            const audioFile = files.find(x => isAudioLikeFile(x));
+            if (audioFile) {
+                void handleAudioVideoFile(audioFile);
+                return;
+            }
+            const mediaFile = files.find(
+                x =>
+                    isSupportedWallpaperType(resolveWallpaperMime(x), x.name) ||
+                    x.type.startsWith("image/") ||
+                    x.type.startsWith("video/"),
+            );
+            if (mediaFile) {
+                void handleWallpaperUpload(mediaFile);
                 return;
             }
             if (files[0]) void handleMidiFile(files[0]);
@@ -405,65 +829,73 @@ export default function App() {
             window.removeEventListener("dragleave", leave);
             window.removeEventListener("drop", drop);
         };
-    }, [handleMidiFile, handleImageUpload]);
+    }, [handleAudioVideoFile, handleMidiFile, handleWallpaperUpload]);
 
-    const sustain = audio.sustain;
+    const sustain = audioUi.sustain;
 
     return (
         <div className="relative h-dvh w-screen overflow-hidden select-none">
+            {liveKind && liveUrl && (
+                <LiveWallpaper
+                    url={liveUrl}
+                    kind={liveKind}
+                    blurPx={blurPx}
+                    dimAmount={dimAmount}
+                    onPalette={handleLivePalette}
+                    onError={handleLiveWallpaperError}
+                />
+            )}
+
             <div
                 ref={hostRef}
                 className="fixed inset-0 z-0"
                 aria-label={`Piano 3D de ${keyboardRange} teclas (${rangeBounds.label})`}
                 role="application"
-                onPointerDown={() => setActiveMenu(null)}
+                onPointerDown={handleCloseMenu}
             />
 
             <TopBar
-                zen={zen}
-                onEnterZen={() => {
-                    setActiveMenu(null);
-                    setSongsOpen(false);
-                    setZen(true);
-                }}
+                zen={zen || introBlocking}
+                onEnterZen={handleEnterZen}
                 songsOpen={songsOpen}
-                onOpenSongs={() => {
-                    setActiveMenu(null);
-                    setSongsOpen(v => !v);
-                }}
+                onOpenSongs={handleOpenSongs}
                 activeMenu={activeMenu}
-                onToggleMenu={menu => {
-                    setSongsOpen(false);
-                    setActiveMenu(cur => (cur === menu ? null : menu));
-                }}
+                onToggleMenu={handleToggleMenu}
                 palette={palette}
-                song={player.song}
-                playing={player.playing}
-                rate={player.rate}
-                learnMode={player.learnMode}
-                loopA={player.loopA}
-                loopB={player.loopB}
-                loopEnabled={player.loopEnabled}
-                showCombo={showCombo}
-                hits={player.hits}
-                combo={player.combo}
-                maxCombo={player.maxCombo}
-                accuracy={player.accuracy}
+                song={playerUi.song}
+                playing={playerUi.playing}
+                rate={playerUi.rate}
+                learnMode={playerUi.learnMode}
+                hasOriginalAudio={playerUi.hasOriginalAudio}
+                audioSource={playerUi.audioSource}
+                onAudioSource={handleAudioSource}
+                loopA={playerUi.loopA}
+                loopB={playerUi.loopB}
+                loopEnabled={playerUi.loopEnabled}
                 scene={scene}
-                onCloseSong={() => {
-                    player.setLearnMode(false);
-                    loadSong(null);
-                }}
+                onCloseSong={handleCloseSong}
             />
+
+            {/* Kinetic streak stage (upper-right, toggled by Ajustes → Racha; stays visible in Hide-HUD mode) */}
+            <div
+                aria-hidden={introBlocking || undefined}
+                className={`transition-opacity duration-500 ease-out ${
+                    introBlocking ? "pointer-events-none opacity-0" : "opacity-100"
+                }`}
+            >
+                <ComboHud enabled={showCombo} accentHex={palette.accentHex} />
+            </div>
 
             {/* Viewport-anchored compact popovers (strictly fixed at top: 62px right under the top bar) */}
             <StudioPanel
                 activeMenu={zen ? null : activeMenu}
-                onClose={() => setActiveMenu(null)}
+                onClose={handleCloseMenu}
                 wallpaperId={wallpaperId}
-                onSelectWallpaper={setWallpaperId}
+                onSelectWallpaper={handleSelectWallpaper}
                 hasCustomWallpaper={customBlob !== null}
-                onPickCustomWallpaper={() => bgFileRef.current?.click()}
+                customKind={customKind}
+                wallpaperError={wallpaperError}
+                onPickCustomWallpaper={handlePickCustomWallpaper}
                 onClearCustomWallpaper={handleClearCustomWallpaper}
                 blurPx={blurPx}
                 onBlurPx={setBlurPx}
@@ -472,7 +904,10 @@ export default function App() {
                 palette={palette}
                 instrument={instrument}
                 onInstrument={changeInstrument}
-                audioLoadState={audio.loadState}
+                audioLoadState={audioUi.loadState}
+                hasOriginalAudio={playerUi.hasOriginalAudio}
+                audioSource={playerUi.audioSource}
+                onAudioSource={handleAudioSource}
                 volume={volume}
                 onVolume={setVolume}
                 sustain={sustain}
@@ -485,42 +920,59 @@ export default function App() {
                 onBaseOctave={setBaseOctave}
                 view={view}
                 onView={setView}
+                chassisStyle={chassisStyle}
+                onChassisStyle={setChassisStyle}
                 labelMode={labelMode}
                 onLabelMode={setLabelMode}
                 showCombo={showCombo}
-                onToggleCombo={() => setShowCombo(v => !v)}
-                song={player.song}
-                rate={player.rate}
-                handFilter={player.handFilter}
-                loopA={player.loopA}
-                loopB={player.loopB}
-                loopEnabled={player.loopEnabled}
+                onToggleCombo={handleToggleCombo}
+                song={playerUi.song}
+                rate={playerUi.rate}
+                handFilter={playerUi.handFilter}
+                loopA={playerUi.loopA}
+                loopB={playerUi.loopB}
+                loopEnabled={playerUi.loopEnabled}
                 midi={midi}
             />
 
             <SongModal
                 open={songsOpen && !zen}
-                onClose={() => setSongsOpen(false)}
+                onClose={handleCloseSongs}
                 palette={palette}
-                activeSong={player.song}
-                learnMode={player.learnMode}
-                onToggleLearnMode={() => player.toggleLearnMode()}
-                onSelectDemo={(id, withWait) => void handleSelectDemo(id, withWait)}
-                onPickMidiFile={() => midiFileRef.current?.click()}
-                onDropMidiFile={file => void handleMidiFile(file)}
-                onSubmitVirtualPiano={(notation, withWait) => void handleVirtualPiano(notation, withWait)}
+                activeSong={playerUi.song}
+                extractedSongs={extractedSongs}
+                learnMode={playerUi.learnMode}
+                onToggleLearnMode={handleToggleLearnMode}
+                onSelectDemo={handleSelectDemoCb}
+                onSelectExtractedSong={handleSelectExtractedCb}
+                onRemoveExtractedSong={handleRemoveExtractedSong}
+                onDownloadMidi={handleDownloadMidi}
+                onPickMidiFile={handlePickMidiFile}
+                onDropMidiFile={handleDropMidiCb}
+                onPickAudioVideoFile={handlePickAudioVideoFile}
+                onDropAudioVideoFile={handleDropAudioVideoCb}
+                audioEngine={audioEngine}
+                onAudioEngine={setAudioEngine}
+                audioSensitivity={audioSensitivity}
+                onAudioSensitivity={setAudioSensitivity}
+                audioAnalyzing={audioAnalyzing}
+                audioStage={audioStage}
+                audioProgress={audioProgress}
+                audioBackend={audioBackend}
+                audioError={audioError}
+                onSubmitVirtualPiano={handleSubmitVirtualPianoCb}
             />
 
-            {/* Subtle Zen exit whisper */}
-            {zen && (
+            {/* Hide-HUD recording mode: tiny ultra-subtle restore button (low opacity until hovered) */}
+            {zen && !introBlocking && (
                 <button
                     type="button"
                     onClick={() => setZen(false)}
-                    className="klem-bar fixed right-4 top-2.5 z-30 inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-medium opacity-55 transition-opacity hover:opacity-100"
-                    title="Mostrar barra (Alt+H o Tab)"
+                    className="klem-restore fixed right-3 top-3 z-30 inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full"
+                    aria-label="Mostrar barra (Alt+H o Esc)"
+                    title="Mostrar barra (Alt+H · Esc)"
                 >
-                    <EyeIcon width={13} height={13} />
-                    <span>Alt+H</span>
+                    <EyeIcon width={14} height={14} />
                 </button>
             )}
 
@@ -542,24 +994,44 @@ export default function App() {
             />
 
             <input
-                ref={bgFileRef}
+                ref={audioFileRef}
                 type="file"
-                accept="image/*"
+                accept={AUDIO_VIDEO_ACCEPT}
                 className="hidden"
                 onChange={e => {
-                    void handleImageUpload(e.target.files?.[0]);
+                    void handleAudioVideoFile(e.target.files?.[0]);
                     e.target.value = "";
                 }}
             />
 
+            <input
+                ref={bgFileRef}
+                type="file"
+                accept={WALLPAPER_ACCEPT}
+                className="hidden"
+                onChange={e => {
+                    void handleWallpaperUpload(e.target.files?.[0]);
+                    e.target.value = "";
+                }}
+            />
+
+            {introMounted && (
+                <IntroOverlay
+                    exiting={introPhase === "exiting"}
+                    palette={palette}
+                    onEnter={handleEnterIntro}
+                    onExited={handleIntroExited}
+                />
+            )}
+
             {dragging && (
                 <div className="klem-backdrop pointer-events-none fixed inset-0 z-50 flex items-center justify-center p-6">
-                    <div className="klem-modal flex flex-col items-center gap-2 rounded-[18px] px-8 py-6 text-center">
+                    <div className="klem-modal flex flex-col items-center gap-2 rounded-[22px] px-8 py-6 text-center">
                         <span className="klem-circle-btn is-active !h-9 !w-9">
                             <UploadIcon width={15} height={15} />
                         </span>
                         <p className="text-[13.5px] font-medium text-[var(--klem-ink)]">
-                            Suelta .mid o imagen
+                            Suelta .mid, audio, imagen, GIF o vídeo
                         </p>
                     </div>
                 </div>

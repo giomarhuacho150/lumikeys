@@ -1,5 +1,6 @@
 import {
     WALLPAPER_PRESETS,
+    getPresetPalette,
     type AdaptivePalette,
     type BuiltinWallpaperId,
     type WallpaperId,
@@ -12,8 +13,78 @@ const DB_NAME = "lumikeys-wallpapers";
 const STORE_NAME = "wallpapers";
 const CUSTOM_KEY = "custom-bg";
 
+/** Accepted custom wallpaper formats (kept as raw Blobs — GIFs, WebP/AVIF animations & videos are never flattened). */
+export const WALLPAPER_ACCEPT =
+    "image/*,video/*,.gif,.webp,.avif,.apng,.mp4,.webm,.mov,.m4v,.ogv,.ogg,.mkv";
+export const WALLPAPER_MAX_BYTES = 50 * 1024 * 1024;
+
+export type WallpaperMediaKind = "image" | "gif" | "video";
+
+const VIDEO_EXTENSIONS = new Set(["mp4", "webm", "mov", "m4v", "ogv", "mkv"]);
+
+const VIDEO_MIME_BY_EXT: Record<string, string> = {
+    mp4: "video/mp4",
+    webm: "video/webm",
+    mov: "video/quicktime",
+    m4v: "video/x-m4v",
+    ogv: "video/ogg",
+    ogg: "video/ogg",
+    mkv: "video/x-matroska",
+};
+
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    jfif: "image/jpeg",
+    png: "image/png",
+    apng: "image/apng",
+    webp: "image/webp",
+    avif: "image/avif",
+    gif: "image/gif",
+    bmp: "image/bmp",
+    svg: "image/svg+xml",
+    ico: "image/x-icon",
+};
+
+function fileExtension(name: string): string {
+    const dot = name.lastIndexOf(".");
+    return dot >= 0 ? name.slice(dot + 1).toLowerCase().trim() : "";
+}
+
+export function resolveWallpaperMime(file: File): string {
+    const direct = (file.type || "").toLowerCase().trim();
+    const ext = fileExtension(file.name);
+    if (direct && (direct.startsWith("image/") || direct.startsWith("video/"))) {
+        return direct;
+    }
+    if (ext && VIDEO_MIME_BY_EXT[ext]) return VIDEO_MIME_BY_EXT[ext];
+    if (ext && IMAGE_MIME_BY_EXT[ext]) return IMAGE_MIME_BY_EXT[ext];
+    return direct;
+}
+
+export function isSupportedWallpaperType(mime: string, fileName = ""): boolean {
+    const m = mime.toLowerCase().trim();
+    if (m.startsWith("image/") || m.startsWith("video/")) return true;
+    const ext = fileExtension(fileName);
+    return ext in VIDEO_MIME_BY_EXT || ext in IMAGE_MIME_BY_EXT;
+}
+
+export function wallpaperMediaKind(mime: string, fileName = ""): WallpaperMediaKind {
+    const m = mime.toLowerCase().trim();
+    const ext = fileExtension(fileName);
+    if (m === "image/gif" || ext === "gif") return "gif";
+    if (m.startsWith("video/") || VIDEO_EXTENSIONS.has(ext) || ext === "ogg") return "video";
+    return "image";
+}
+
+/** GIFs & videos are rendered live in the DOM behind the transparent WebGL canvas (never frozen to frame 1). */
+export function isAnimatedWallpaperKind(kind: WallpaperMediaKind): boolean {
+    return kind === "gif" || kind === "video";
+}
+
 export interface StoredCustomWallpaper {
     blob: Blob;
+    mimeType: string;
     name: string;
     updatedAt: number;
 }
@@ -47,9 +118,12 @@ function openWallpaperDb(): Promise<IDBDatabase> {
 }
 
 export async function saveCustomWallpaper(file: File): Promise<StoredCustomWallpaper> {
+    const mimeType = resolveWallpaperMime(file) || "application/octet-stream";
     const entry: StoredCustomWallpaper = {
-        blob: file,
-        name: file.name || "Mi foto",
+        // Raw Blob + MIME type straight into IndexedDB (animated GIF/video frames fully preserved)
+        blob: new Blob([file], { type: mimeType }),
+        mimeType,
+        name: file.name || "Mi fondo",
         updatedAt: Date.now(),
     };
     try {
@@ -77,7 +151,10 @@ export async function loadCustomWallpaper(): Promise<StoredCustomWallpaper | nul
             req.onerror = () => reject(req.error ?? new Error("IndexedDB read error"));
         });
         db.close();
-        return result && result.blob instanceof Blob ? result : null;
+        if (!result || !(result.blob instanceof Blob)) return null;
+        // Backwards-compatible with entries saved before mimeType existed
+        const mimeType = (result.mimeType || result.blob.type || "image/png").toLowerCase();
+        return { ...result, mimeType };
     } catch {
         return null;
     }
@@ -222,8 +299,12 @@ function paintPresetSource(id: BuiltinWallpaperId): HTMLCanvasElement {
 }
 
 // ============================================================================
-// 3. HARMONIOUS 2-COLOR PALETTE EXTRACTION (TINY OFFSCREEN CANVAS + HSL CLAMP)
+// 3. SATURATION-WEIGHTED HUE HISTOGRAM PALETTE EXTRACTION (64×64 CANVAS)
 // ============================================================================
+
+const SAMPLE_SIZE = 64;
+const HUE_BINS = 36; // 10° per bin
+const MIN_SECONDARY_HUE_SEP = 35;
 
 function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
     r /= 255;
@@ -274,193 +355,255 @@ function hslToHex(h: number, s: number, l: number): string {
 }
 
 function hueDiff(a: number, b: number): number {
-    const d = Math.abs(((a - b) % 360 + 540) % 360 - 180);
-    return d;
-}
-
-/** Measures visual warmth (1 = amber/peach/gold/coral, 0 = blue/cyan/teal/indigo). */
-function warmthScore(h: number): number {
-    const hn = ((h % 360) + 360) % 360;
-    const distWarm = hueDiff(hn, 32);
-    return 1 - distWarm / 180;
+    return Math.abs((((a - b) % 360) + 540) % 360 - 180);
 }
 
 /**
- * Deflects muddy olive / khaki / swampy yellow-green hues (52°..108°) cleanly into
- * either radiant honey-gold (34°..46°) or crisp jewel seafoam-teal (156°..176°).
+ * Boosts extracted note/glow tones into a rich luminous range:
+ * vivid saturation [0.78, 0.96] and balanced lightness [0.46, 0.62]
+ * so falling bars never wash out to pale beige over bright skies or sunsets.
  */
-function purifyJewelHue(h: number): number {
+function boostLuminousTone(h: number, s: number, l: number): { h: number; s: number; l: number } {
     const hn = ((h % 360) + 360) % 360;
-    if (hn > 50 && hn < 112) {
-        return hn < 78 ? 36 + ((hn - 50) / 28) * 10 : 158 + ((hn - 78) / 34) * 16;
+    const sNorm = Math.max(0, Math.min(1, (s - 0.18) / 0.82));
+    const boostedS = Math.max(0.78, Math.min(0.96, 0.78 + sNorm * 0.18)); // strictly [0.78, 0.96]
+    const lNorm = Math.max(0, Math.min(1, (l - 0.12) / 0.78));
+    // Gentle perceptual lift for deep blues/indigos & subtle richness dip for sunlit yellows/peaches
+    const deepCoolLift = hn >= 215 && hn <= 285 ? 0.04 : 0;
+    const warmSunDip = hn >= 26 && hn <= 68 ? -0.025 : 0;
+    const boostedL = Math.max(0.46, Math.min(0.62, 0.48 + lNorm * 0.115 + deepCoolLift + warmSunDip));
+    return { h: hn, s: boostedS, l: boostedL };
+}
+
+function sampleSourcePixels(source: CanvasImageSource, sw = SAMPLE_SIZE, sh = SAMPLE_SIZE): Uint8ClampedArray | null {
+    const c = document.createElement("canvas");
+    c.width = sw;
+    c.height = sh;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(source, 0, 0, sw, sh);
+    return ctx.getImageData(0, 0, sw, sh).data;
+}
+
+/**
+ * Detects whether a video/image frame is essentially black (e.g. fade-in at frame 0),
+ * so LiveWallpaper can seek slightly forward before extracting its palette.
+ */
+export function isMediaFrameBlack(el: HTMLImageElement | HTMLVideoElement): boolean {
+    try {
+        const ready =
+            el instanceof HTMLVideoElement
+                ? el.readyState >= 2 && el.videoWidth > 0
+                : el.complete && el.naturalWidth > 0;
+        if (!ready) return true;
+        const data = sampleSourcePixels(el, SAMPLE_SIZE, SAMPLE_SIZE);
+        if (!data) return false;
+
+        let lumSum = 0;
+        let visiblePixels = 0;
+        let nonBlackPixels = 0;
+        for (let i = 0; i < data.length; i += 4) {
+            if (data[i + 3] < 32) continue;
+            const lum = (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]) / 255;
+            lumSum += lum;
+            visiblePixels++;
+            if (lum >= 0.075) nonBlackPixels++;
+        }
+        if (visiblePixels === 0) return true;
+        const avgLum = lumSum / visiblePixels;
+        const nonBlackRatio = nonBlackPixels / visiblePixels;
+        return avgLum < 0.045 && nonBlackRatio < 0.035;
+    } catch {
+        return false;
     }
-    return hn;
 }
 
 export function extractAdaptivePalette(
     source: CanvasImageSource,
     fallback: AdaptivePalette,
+    sampleW = SAMPLE_SIZE,
+    sampleH = SAMPLE_SIZE,
 ): AdaptivePalette {
-    const SW = 64;
-    const SH = 36;
-    const c = document.createElement("canvas");
-    c.width = SW;
-    c.height = SH;
-    const ctx = c.getContext("2d", { willReadFrequently: true });
-    if (!ctx) return fallback;
-
-    ctx.drawImage(source, 0, 0, SW, SH);
-    const data = ctx.getImageData(0, 0, SW, SH).data;
-
-    const BINS = 24;
-    const binW = new Float32Array(BINS);
-    const binCos = new Float32Array(BINS);
-    const binSin = new Float32Array(BINS);
-    const binS = new Float32Array(BINS);
-    const binL = new Float32Array(BINS);
+    const data = sampleSourcePixels(source, sampleW, sampleH);
+    if (!data) return fallback;
 
     let sumR = 0;
     let sumG = 0;
     let sumB = 0;
     let count = 0;
-
     for (let i = 0; i < data.length; i += 4) {
-        const r = data[i];
-        const g = data[i + 1];
-        const b = data[i + 2];
-        sumR += r;
-        sumG += g;
-        sumB += b;
+        if (data[i + 3] < 128) continue;
+        sumR += data[i];
+        sumG += data[i + 1];
+        sumB += data[i + 2];
         count++;
+    }
+    if (count === 0) return fallback;
 
-        const [h, s, l] = rgbToHsl(r, g, b);
-        if (s < 0.10 || l < 0.07 || l > 0.93) continue;
+    const buildHistogram = (minSat: number, minLum: number, maxLum: number) => {
+        const binW = new Float32Array(HUE_BINS);
+        const binCos = new Float32Array(HUE_BINS);
+        const binSin = new Float32Array(HUE_BINS);
+        const binS = new Float32Array(HUE_BINS);
+        const binL = new Float32Array(HUE_BINS);
+        let validPixels = 0;
 
-        // Emphasize rich luminous chromatic tones; gently de-prioritize muddy yellow-olive foliage
-        const lumWeight = 1 - Math.abs(l - 0.54) * 1.4;
-        const olivePenalty = h > 54 && h < 106 ? 0.52 : 1.0;
-        const w = Math.max(0.05, lumWeight) * (0.22 + s * s * 2.0) * olivePenalty;
-        const idx = Math.floor((((h % 360) + 360) % 360) / (360 / BINS)) % BINS;
-        const rad = (h * Math.PI) / 180;
-        binW[idx] += w;
-        binCos[idx] += Math.cos(rad) * w;
-        binSin[idx] += Math.sin(rad) * w;
-        binS[idx] += s * w;
-        binL[idx] += l * w;
+        for (let i = 0; i < data.length; i += 4) {
+            if (data[i + 3] < 128) continue;
+            const [h, s, l] = rgbToHsl(data[i], data[i + 1], data[i + 2]);
+            if (l < minLum || l > maxLum || s < minSat) continue;
+
+            // Vibrancy peaks near mid-lightness (L = 0.50) and tapers smoothly toward dark/light extremes
+            const vibrancy = Math.max(0.08, 1 - Math.abs(l - 0.5) * 1.75);
+            const w = s * s * vibrancy;
+            const idx = Math.floor((((h % 360) + 360) % 360) / (360 / HUE_BINS)) % HUE_BINS;
+            const rad = (h * Math.PI) / 180;
+            binW[idx] += w;
+            binCos[idx] += Math.cos(rad) * w;
+            binSin[idx] += Math.sin(rad) * w;
+            binS[idx] += s * w;
+            binL[idx] += l * w;
+            validPixels++;
+        }
+        return { binW, binCos, binSin, binS, binL, validPixels };
+    };
+
+    // Strict pass: ignore near-black (L < 0.12), near-white (L > 0.90), and low-saturation grey (S < 0.22)
+    let hist = buildHistogram(0.22, 0.12, 0.9);
+    // Gentle fallback for ultra-muted / pastel wallpapers before falling back to preset defaults
+    if (hist.validPixels < 12) {
+        hist = buildHistogram(0.08, 0.08, 0.94);
+    }
+    if (hist.validPixels < 6) {
+        return fallback;
     }
 
-    const smoothW = new Float32Array(BINS);
-    for (let i = 0; i < BINS; i++) {
-        const prev = (i + BINS - 1) % BINS;
-        const next = (i + 1) % BINS;
-        smoothW[i] = binW[prev] * 0.25 + binW[i] * 0.5 + binW[next] * 0.25;
+    const { binW, binCos, binSin, binS, binL } = hist;
+    const smoothW = new Float32Array(HUE_BINS);
+    for (let i = 0; i < HUE_BINS; i++) {
+        const prev = (i + HUE_BINS - 1) % HUE_BINS;
+        const next = (i + 1) % HUE_BINS;
+        smoothW[i] = binW[prev] * 0.2 + binW[i] * 0.6 + binW[next] * 0.2;
     }
 
     let bestA = -1;
     let bestAW = 0;
-    for (let i = 0; i < BINS; i++) {
+    for (let i = 0; i < HUE_BINS; i++) {
         if (smoothW[i] > bestAW) {
             bestAW = smoothW[i];
             bestA = i;
         }
     }
-
-    if (bestA < 0 || bestAW < 0.7) {
+    if (bestA < 0 || bestAW <= 0.001) {
         return fallback;
     }
 
-    const hueOfBin = (idx: number) => {
-        if (binW[idx] > 0.001) {
-            const ang = (Math.atan2(binSin[idx], binCos[idx]) * 180) / Math.PI;
-            return (ang + 360) % 360;
+    const resolveBinTone = (centerIdx: number) => {
+        const prev = (centerIdx + HUE_BINS - 1) % HUE_BINS;
+        const next = (centerIdx + 1) % HUE_BINS;
+        const totalW = binW[prev] * 0.35 + binW[centerIdx] + binW[next] * 0.35;
+        if (totalW <= 0.0001) {
+            return { h: (centerIdx + 0.5) * (360 / HUE_BINS), s: 0.78, l: 0.6 };
         }
-        return (idx + 0.5) * (360 / BINS);
+        const cosSum = binCos[prev] * 0.35 + binCos[centerIdx] + binCos[next] * 0.35;
+        const sinSum = binSin[prev] * 0.35 + binSin[centerIdx] + binSin[next] * 0.35;
+        const h = ((Math.atan2(sinSum, cosSum) * 180) / Math.PI + 360) % 360;
+        const s = (binS[prev] * 0.35 + binS[centerIdx] + binS[next] * 0.35) / totalW;
+        const l = (binL[prev] * 0.35 + binL[centerIdx] + binL[next] * 0.35) / totalW;
+        return { h, s, l };
     };
 
-    const hA = purifyJewelHue(hueOfBin(bestA));
-    const sA = binW[bestA] > 0.001 ? binS[bestA] / binW[bestA] : 0.72;
-    const lA = binW[bestA] > 0.001 ? binL[bestA] / binW[bestA] : 0.66;
+    const rawA = resolveBinTone(bestA);
 
-    // Seek a genuinely distinct second hue (strong separation 95°..175° for effortless Left/Right contrast)
-    let bestB = -1;
-    let bestBScore = 0;
-    for (let i = 0; i < BINS; i++) {
-        if (smoothW[i] < bestAW * 0.08) continue;
-        const hCand = purifyJewelHue(hueOfBin(i));
-        const sep = hueDiff(hA, hCand);
-        if (sep < 92) continue;
-        const sepBonus = 0.72 + 0.28 * Math.sin(Math.min(1, (sep - 90) / 85) * Math.PI);
-        const score = smoothW[i] * sepBonus;
-        if (score > bestBScore) {
-            bestBScore = score;
-            bestB = i;
+    // Pick a distinct secondary color at least 35° away in hue (preferring true local peaks first)
+    const findSecondary = (requireLocalPeak: boolean, minShare: number) => {
+        let bestIdx = -1;
+        let bestScore = 0;
+        for (let i = 0; i < HUE_BINS; i++) {
+            if (smoothW[i] < bestAW * minShare) continue;
+            if (requireLocalPeak) {
+                const prev = (i + HUE_BINS - 1) % HUE_BINS;
+                const next = (i + 1) % HUE_BINS;
+                if (smoothW[i] < smoothW[prev] * 0.98 || smoothW[i] < smoothW[next] * 0.98) continue;
+            }
+            const cand = resolveBinTone(i);
+            const sep = hueDiff(rawA.h, cand.h);
+            if (sep < MIN_SECONDARY_HUE_SEP) continue;
+            // Reward distinct hues without discarding vivid analogous pairs (e.g. crimson + gold)
+            const sepFactor = 0.78 + 0.22 * Math.min(1, (sep - MIN_SECONDARY_HUE_SEP) / 100);
+            const score = smoothW[i] * sepFactor;
+            if (score > bestScore) {
+                bestScore = score;
+                bestIdx = i;
+            }
         }
-    }
+        return bestIdx;
+    };
 
-    let hB: number;
-    let sB: number;
-    let lB: number;
+    let bestB = findSecondary(true, 0.04);
+    if (bestB < 0) bestB = findSecondary(false, 0.06);
+
+    let rawB: { h: number; s: number; l: number };
     if (bestB >= 0) {
-        hB = purifyJewelHue(hueOfBin(bestB));
-        sB = binW[bestB] > 0.001 ? binS[bestB] / binW[bestB] : 0.72;
-        lB = binW[bestB] > 0.001 ? binL[bestB] / binW[bestB] : 0.66;
+        rawB = resolveBinTone(bestB);
     } else {
-        // Synthesize a radiant warm/cool jewel complement when wallpaper is tonal or monochrome
-        const isWarm = warmthScore(hA) > 0.5;
-        hB = purifyJewelHue((hA + (isWarm ? 168 : 152)) % 360);
-        sB = 0.74;
-        lB = 0.68;
-    }
-
-    // Guarantee strong final hue contrast (>= 95°) even after olive deflection
-    if (hueDiff(hA, hB) < 95) {
-        const isWarm = warmthScore(hA) > 0.5;
-        hB = purifyJewelHue((hA + (isWarm ? 164 : 148)) % 360);
-    }
-
-    // Enforce rich, luminous jewel/warm contrast — with extra perceptual lightness lift on blue/indigo/violet hues
-    const clampLuminous = (h: number, s: number, l: number) => {
-        const hn = ((h % 360) + 360) % 360;
-        const coolLift = hn >= 195 && hn <= 295 ? 0.065 : 0;
-        return {
-            h: hn,
-            s: Math.max(0.64, Math.min(0.85, s * 0.55 + 0.42)),
-            l: Math.max(0.64 + coolLift, Math.min(0.75 + coolLift * 0.7, l * 0.28 + 0.53 + coolLift)),
+        // Monochromatic wallpaper fallback: synthesize a vivid analogous/complementary companion (>= 48° away)
+        const candAnalog = (rawA.h + 52) % 360;
+        const shift = candAnalog >= 68 && candAnalog <= 104 ? -52 : 52;
+        rawB = {
+            h: (rawA.h + shift + 360) % 360,
+            s: Math.max(0.75, rawA.s),
+            l: rawA.l > 0.56 ? rawA.l - 0.08 : rawA.l + 0.08,
         };
-    };
+    }
 
-    const toneA = clampLuminous(hA, sA, lA);
-    const toneB = clampLuminous(hB, sB, lB);
-
-    // Assign cooler jewel tone to Left hand (bass) and radiant warm tone to Right hand (treble)
-    const [coolTone, warmTone] =
-        warmthScore(toneA.h) <= warmthScore(toneB.h) ? [toneA, toneB] : [toneB, toneA];
+    const primary = boostLuminousTone(rawA.h, rawA.s, rawA.l);
+    const secondary = boostLuminousTone(rawB.h, rawB.s, rawB.l);
 
     // Derive calm smoked-glass HUD tint from average wallpaper hue
-    const avgR = count > 0 ? sumR / count : 24;
-    const avgG = count > 0 ? sumG / count : 26;
-    const avgB = count > 0 ? sumB / count : 36;
+    const avgR = sumR / count;
+    const avgG = sumG / count;
+    const avgB = sumB / count;
     const [avgH, avgS] = rgbToHsl(avgR, avgG, avgB);
-    const hudHue = avgS > 0.05 ? avgH : coolTone.h;
-    const hudSat = Math.max(0.14, Math.min(0.28, avgS * 0.60 + 0.08));
+    const hudHue = avgS > 0.05 ? avgH : primary.h;
+    const hudSat = Math.max(0.14, Math.min(0.28, avgS * 0.6 + 0.08));
 
     const [sr, sg, sb] = hslToRgb(hudHue, hudSat, 0.11);
     const [dr, dg, db] = hslToRgb(hudHue, hudSat * 0.95, 0.075);
     const [br, bg, bb] = hslToRgb(hudHue, hudSat * 0.72, 0.86);
 
-    const accentTone = warmthScore(toneA.h) > 0.52 ? warmTone : coolTone;
-
     return {
-        leftHex: hslToHex(coolTone.h, coolTone.s, coolTone.l),
-        leftHighlightHex: hslToHex(coolTone.h, Math.max(0.54, coolTone.s - 0.08), Math.min(0.91, coolTone.l + 0.20)),
-        rightHex: hslToHex(warmTone.h, warmTone.s, warmTone.l),
-        rightHighlightHex: hslToHex(warmTone.h, Math.max(0.54, warmTone.s - 0.08), Math.min(0.91, warmTone.l + 0.20)),
-        accentHex: hslToHex(accentTone.h, Math.min(0.86, accentTone.s + 0.04), Math.min(0.75, accentTone.l + 0.02)),
-        ambientHex: hslToHex(hudHue, Math.min(0.48, hudSat + 0.16), 0.66),
+        // Primary color drives Right hand (melody) & HUD accent; Secondary drives Left hand (bass)
+        rightHex: hslToHex(primary.h, primary.s, primary.l),
+        rightHighlightHex: hslToHex(primary.h, Math.max(0.74, primary.s - 0.04), Math.min(0.76, primary.l + 0.14)),
+        leftHex: hslToHex(secondary.h, secondary.s, secondary.l),
+        leftHighlightHex: hslToHex(secondary.h, Math.max(0.74, secondary.s - 0.04), Math.min(0.76, secondary.l + 0.14)),
+        accentHex: hslToHex(primary.h, primary.s, primary.l),
+        ambientHex: hslToHex(primary.h, Math.min(0.62, primary.s * 0.65), 0.58),
         hudSurfaceRgb: `${sr}, ${sg}, ${sb}`,
         hudDeepRgb: `${dr}, ${dg}, ${db}`,
         hudBorderRgb: `${br}, ${bg}, ${bb}`,
     };
+}
+
+/**
+ * One-shot palette extraction for live image/GIF/video wallpapers on a 64×64 offscreen canvas.
+ * Call after `img.decode()`/`onload` or video `loadeddata`/`seeked`; always falls back safely.
+ */
+export function extractPaletteFromMedia(
+    el: HTMLImageElement | HTMLVideoElement,
+    fallback: AdaptivePalette = WALLPAPER_PRESETS["dusk-window"].fallbackPalette,
+): AdaptivePalette {
+    try {
+        const ready =
+            el instanceof HTMLVideoElement
+                ? el.readyState >= 2 && el.videoWidth > 0
+                : el.complete && el.naturalWidth > 0;
+        if (!ready) return fallback;
+        return extractAdaptivePalette(el, fallback, SAMPLE_SIZE, SAMPLE_SIZE);
+    } catch {
+        return fallback;
+    }
 }
 
 // ============================================================================
@@ -578,8 +721,7 @@ export async function buildWallpaperRender(
 
     const presetId: BuiltinWallpaperId = id === "custom" ? "dusk-window" : id;
     const src = paintPresetSource(presetId);
-    const fallback = WALLPAPER_PRESETS[presetId].fallbackPalette;
-    const palette = extractAdaptivePalette(src, fallback);
+    const palette = getPresetPalette(presetId);
     const canvas = composeBlurredCanvas(src, src.width, src.height, blurPx, dimAmount);
     return { canvas, palette, aspect: WALLPAPER_W / WALLPAPER_H };
 }

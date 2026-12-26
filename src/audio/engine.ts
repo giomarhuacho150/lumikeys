@@ -25,6 +25,11 @@ function salamanderUrls(): Record<string, string> {
   return urls;
 }
 
+export interface OriginalAudioHandle {
+  source: AudioBufferSourceNode;
+  gain: GainNode;
+}
+
 /** Cualquier fuente sonora capaz de atacar/soltar notas. */
 interface Voice {
   triggerAttack(note: string, time?: number, velocity?: number): unknown;
@@ -53,6 +58,7 @@ class AudioEngine {
   private grandBus!: Tone.Gain;
   private feltBus!: Tone.Gain;
   private epBus!: Tone.Gain;
+  private originalBus!: Tone.Gain;
   private grandVerb!: Tone.Reverb;
   private feltVerb!: Tone.Reverb;
   private epVerb!: Tone.Reverb;
@@ -88,6 +94,8 @@ class AudioEngine {
     }).connect(this.master);
     // Margen de seguridad previo al compresor para absorber acordes densos y glissandos con Sustain
     const headroom = new Tone.Gain(0.62).connect(comp);
+    // Bus directo y transparente para "Audio original" (conectado al volumen maestro y limitador, sin reverb)
+    this.originalBus = new Tone.Gain(0.95).connect(this.master);
 
     // --- Bus Grand Piano: equilibrado, cálido y sin picos agresivos
     this.grandVerb = new Tone.Reverb({ decay: 2.1, preDelay: 0.015, wet: 0.17 }).connect(headroom);
@@ -389,6 +397,73 @@ class AudioEngine {
     [...this.live.keys()].forEach((m) => this.release(m));
   }
 
+  /** Crea un AudioBufferSourceNode con GainNode propio conectado al bus maestro transparente "Original". */
+  createOriginalBufferSource(buffer: AudioBuffer, playbackRate: number): OriginalAudioHandle {
+    this.init();
+    const ctx = Tone.getContext().rawContext;
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.playbackRate.value = playbackRate;
+    const gain = ctx.createGain();
+    source.connect(gain);
+    Tone.connect(gain, this.originalBus);
+    return { source, gain };
+  }
+
+  /**
+   * Libera las voces activas de un Tone.Sampler con fade-out corto (evitando colas de 2s al cambiar
+   * a Audio Original) y cancela fuentes programadas dentro de la ventana LOOK_AHEAD.
+   */
+  private releaseSamplerFast(sampler: Tone.Sampler | null, now: number, fastFadeSec: number) {
+    if (!sampler) return;
+    const activeMap = (
+      sampler as unknown as {
+        _activeSources?: Map<
+          number,
+          Array<{
+            fadeOut: number;
+            _startTime?: number;
+            _gainNode?: { gain: { cancelScheduledValues: (t: number) => void; setValueAtTime: (v: number, t: number) => void } };
+            stop: (time?: number) => void;
+          }>
+        >;
+      }
+    )._activeSources;
+
+    if (activeMap instanceof Map) {
+      activeMap.forEach((sources) => {
+        while (sources.length) {
+          const source = sources.shift();
+          if (!source) continue;
+          const startTime = typeof source._startTime === 'number' ? source._startTime : -1;
+          if (startTime > now + 0.001) {
+            // Fuente aún no iniciada (en ventana LOOK_AHEAD): silenciar y cancelar antes de sonar
+            try {
+              source._gainNode?.gain.cancelScheduledValues(now);
+              source._gainNode?.gain.setValueAtTime(0, now);
+              source.fadeOut = 0.002;
+              source.stop(startTime);
+            } catch {
+              try {
+                source.stop(now);
+              } catch {
+                /* ignore */
+              }
+            }
+          } else {
+            try {
+              source.fadeOut = fastFadeSec;
+              source.stop(now);
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      });
+    }
+    sampler.releaseAll(now);
+  }
+
   // ---------- Notas programadas (reproductor) ----------
   playScheduled(midi: number, duration: number, time: number, velocity: number) {
     this.init();
@@ -400,13 +475,18 @@ class AudioEngine {
     voice.triggerAttackRelease(toneNote(midi), dur, time, safeVel);
   }
 
-  stopScheduled() {
+  stopScheduled(fastFadeSec = 0.022) {
     if (!this.initialized) return;
     this.clearAllDecayTimers();
     const now = Tone.immediate();
-    [this.grand, this.felt].forEach((s) => s?.releaseAll(now));
+    this.releaseSamplerFast(this.grand, now, fastFadeSec);
+    this.releaseSamplerFast(this.felt, now, fastFadeSec);
     this.epiano.releaseAll(now);
     this.fallback.releaseAll(now);
+    // Cancelar también cualquier ataque PolySynth ya planificado en la ventana LOOK_AHEAD
+    const future = now + LOOK_AHEAD + 0.015;
+    this.epiano.releaseAll(future);
+    this.fallback.releaseAll(future);
     this.live.clear();
     this.held.clear();
     this.sustained.clear();

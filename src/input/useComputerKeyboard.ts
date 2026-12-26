@@ -42,7 +42,12 @@ const isTextField = (el: EventTarget | null) => {
  * Guarda un Map<string, string> (e.code → nota exacta disparada) para evitar notas colgadas
  * cuando el usuario suelta Shift antes que la tecla principal.
  */
-export function useComputerKeyboard(mode: KeyMapMode, octave: number, setOctave: (o: number) => void) {
+export function useComputerKeyboard(
+  mode: KeyMapMode,
+  octave: number,
+  setOctave: (o: number) => void,
+  enabled = true,
+) {
   const modeRef = useRef(mode);
   modeRef.current = mode;
   const octaveRef = useRef(octave);
@@ -51,6 +56,7 @@ export function useComputerKeyboard(mode: KeyMapMode, octave: number, setOctave:
   setRef.current = setOctave;
 
   useEffect(() => {
+    if (!enabled) return;
     // e.code → nombre exacto de nota disparada (p. ej. "C#4") para soltar siempre la misma nota en keyup
     const activeByCode = new Map<string, string>();
     let spaceHeld = false;
@@ -146,5 +152,5 @@ export function useComputerKeyboard(mode: KeyMapMode, octave: number, setOctave:
       document.removeEventListener('visibilitychange', onVis);
       releaseAll();
     };
-  }, [mode]);
+  }, [mode, enabled]);
 }

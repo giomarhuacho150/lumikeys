@@ -23,6 +23,7 @@ import {
     resolveCoreColor,
     type AdaptivePalette,
     type CameraView,
+    type ChassisStyle,
     type CompiledAdaptivePalette,
 } from "./themes";
 
@@ -36,10 +37,33 @@ const BLACK_W = 0.54;
 const BLACK_L = 3.96;
 const BLACK_H = 0.66;
 const BLACK_Y = WHITE_H - 0.11;
-const PRESS_ANGLE_WHITE = 0.094;
-const PRESS_ANGLE_BLACK = 0.098;
-const PRESS_SINK_WHITE = 0.052;
-const PRESS_SINK_BLACK = 0.062;
+export const PRESS_ANGLE_WHITE = 0.058;
+export const PRESS_ANGLE_BLACK = 0.068;
+const PRESS_SINK_WHITE = 0.028;
+const PRESS_SINK_BLACK = 0.032;
+const KEY_ATTACK_SPEED = 36;
+const KEY_RELEASE_SPEED = 22;
+
+/**
+ * Unconditionally stable critically-damped exponential key depression update.
+ * Monotonically approaches target in [0, maxAngle] with zero wobble or overshoot
+ * for any positive dt (including multi-hundred-millisecond lag spikes).
+ */
+export function stepKeyDepressionAngle(
+    currentAngle: number,
+    pressed: boolean,
+    maxAngle: number,
+    dt: number,
+): number {
+    const safeDt = Math.max(0, Number.isFinite(dt) ? dt : 0);
+    const cur = Math.max(0, Math.min(maxAngle, Number.isFinite(currentAngle) ? currentAngle : 0));
+    const target = pressed ? maxAngle : 0;
+    const speed = target > cur ? KEY_ATTACK_SPEED : KEY_RELEASE_SPEED;
+    const alpha = 1 - Math.exp(-speed * safeDt);
+    const next = cur + (target - cur) * alpha;
+    if (Math.abs(target - next) < 1e-4) return target;
+    return Math.max(0, Math.min(maxAngle, next));
+}
 
 // Clean edge-to-edge keyboard with slim top contact strip (no bulky cabinet)
 const DECK_Y = 0.94;
@@ -61,7 +85,7 @@ const LABEL_CANVAS_SIZE = 2048;
 
 const RELEASE_FADE_SEC = 0.26;
 const SUSTAIN_DECAY_SEC = 1.5;
-const MICRO_CALLOUT_COOLDOWN_SEC = 2.4;
+const MICRO_CALLOUT_COOLDOWN_SEC = 1.5;
 const MILESTONE_HOLD_COOLDOWN_SEC = 1.85;
 const MICRO_CALLOUT_WORDS = ["Bien", "Fino", "Perfecto"] as const;
 
@@ -80,6 +104,8 @@ const BLACK_EBONY_PRESSED = new THREE.Color(0x0a0d13);
 const BLACK_LABEL_IDLE = new THREE.Color(0xb6c2d4);
 const BLACK_LABEL_BRIGHT = new THREE.Color(0xffffff);
 const KEY_TINT_LIFT = new THREE.Color(0xffffff);
+const CRYSTAL_BASE_TINT = new THREE.Color(0xf0f8ff);
+const CRYSTAL_RIM_WHITE = new THREE.Color(0xf6fbff);
 
 interface Key3D {
     midi: number;
@@ -91,13 +117,13 @@ interface Key3D {
     restShade: number;
     hasLeftBlack: boolean;
     hasRightBlack: boolean;
+    cutKey: string;
     group: THREE.Group;
     mesh: THREE.Mesh;
     mat: THREE.MeshPhysicalMaterial;
     label: THREE.Mesh | null;
     labelMat: THREE.MeshBasicMaterial | null;
     angle: number;
-    vel: number;
     level: number;
     flash: number;
     activeHand: 0 | 1 | undefined;
@@ -138,6 +164,8 @@ interface RewardToast {
     age: number;
     duration: number;
     milestone: boolean;
+    /** Tilt direction for the elastic pop-in micro-kick (alternates per callout). */
+    tilt: number;
 }
 
 interface CamParams {
@@ -475,6 +503,334 @@ function disposeObjectTree(root: THREE.Object3D, preserveMats?: Set<THREE.Materi
 }
 
 /**
+ * Builds a single seamless monolithic frosted-crystal outer chassis shell
+ * (top rail + left/right cheeks + stepped-down front lip) with 45° outer chamfers,
+ * zero coplanar overlapping faces, and zero internal divider walls.
+ */
+function createCrystalFrameGeometry(
+    ox: number,
+    ix: number,
+    zRear: number,
+    zRailFront: number,
+    zLipBack: number,
+    zFront: number,
+    yTop: number,
+    yLip: number,
+    yBedBot: number,
+    yBot: number,
+    b: number,
+    bi: number,
+): THREE.BufferGeometry {
+    const positions: number[] = [];
+    const normals: number[] = [];
+    const S2 = Math.SQRT1_2;
+    const S3 = 1 / Math.sqrt(3);
+
+    type Vec3 = readonly [number, number, number];
+
+    const pushTri = (a: Vec3, p: Vec3, c: Vec3, nx: number, ny: number, nz: number) => {
+        const abx = p[0] - a[0];
+        const aby = p[1] - a[1];
+        const abz = p[2] - a[2];
+        const acx = c[0] - a[0];
+        const acy = c[1] - a[1];
+        const acz = c[2] - a[2];
+        const cx = aby * acz - abz * acy;
+        const cy = abz * acx - abx * acz;
+        const cz = abx * acy - aby * acx;
+        const flip = cx * nx + cy * ny + cz * nz < 0;
+        const v1 = flip ? c : p;
+        const v2 = flip ? p : c;
+        positions.push(a[0], a[1], a[2], v1[0], v1[1], v1[2], v2[0], v2[1], v2[2]);
+        normals.push(nx, ny, nz, nx, ny, nz, nx, ny, nz);
+    };
+
+    const pushQuad = (a: Vec3, p: Vec3, c: Vec3, d: Vec3, nx: number, ny: number, nz: number) => {
+        pushTri(a, p, c, nx, ny, nz);
+        pushTri(a, c, d, nx, ny, nz);
+    };
+
+    // 1. Continuous U-shaped top deck (y = yTop) — shared vertices, zero corner seams
+    pushQuad(
+        [-ox + b, yTop, zRear + b],
+        [ox - b, yTop, zRear + b],
+        [ox - b, yTop, zRailFront - bi],
+        [-ox + b, yTop, zRailFront - bi],
+        0, 1, 0,
+    );
+    pushQuad(
+        [-ox + b, yTop, zRailFront - bi],
+        [-ix - bi, yTop, zRailFront - bi],
+        [-ix - bi, yTop, zFront - b],
+        [-ox + b, yTop, zFront - b],
+        0, 1, 0,
+    );
+    pushQuad(
+        [ix + bi, yTop, zRailFront - bi],
+        [ox - b, yTop, zRailFront - bi],
+        [ox - b, yTop, zFront - b],
+        [ix + bi, yTop, zFront - b],
+        0, 1, 0,
+    );
+
+    // 2. Outer perimeter 45° top chamfers + 4 outer corner miters
+    pushQuad(
+        [-ox + b, yTop, zRear + b],
+        [ox - b, yTop, zRear + b],
+        [ox - b, yTop - b, zRear],
+        [-ox + b, yTop - b, zRear],
+        0, S2, -S2,
+    );
+    pushQuad(
+        [-ox + b, yTop, zRear + b],
+        [-ox + b, yTop, zFront - b],
+        [-ox, yTop - b, zFront - b],
+        [-ox, yTop - b, zRear + b],
+        -S2, S2, 0,
+    );
+    pushQuad(
+        [ox - b, yTop, zRear + b],
+        [ox - b, yTop, zFront - b],
+        [ox, yTop - b, zFront - b],
+        [ox, yTop - b, zRear + b],
+        S2, S2, 0,
+    );
+    pushQuad(
+        [-ox + b, yTop, zFront - b],
+        [-ix - bi, yTop, zFront - b],
+        [-ix, yTop - b, zFront],
+        [-ox + b, yTop - b, zFront],
+        0, S2, S2,
+    );
+    pushQuad(
+        [ix + bi, yTop, zFront - b],
+        [ox - b, yTop, zFront - b],
+        [ox - b, yTop - b, zFront],
+        [ix, yTop - b, zFront],
+        0, S2, S2,
+    );
+
+    // Outer top corner miters
+    pushTri(
+        [-ox + b, yTop, zFront - b],
+        [-ox, yTop - b, zFront - b],
+        [-ox + b, yTop - b, zFront],
+        -S3, S3, S3,
+    );
+    pushTri(
+        [ox - b, yTop, zFront - b],
+        [ox - b, yTop - b, zFront],
+        [ox, yTop - b, zFront - b],
+        S3, S3, S3,
+    );
+    pushTri(
+        [-ox + b, yTop, zRear + b],
+        [-ox + b, yTop - b, zRear],
+        [-ox, yTop - b, zRear + b],
+        -S3, S3, -S3,
+    );
+    pushTri(
+        [ox - b, yTop, zRear + b],
+        [ox, yTop - b, zRear + b],
+        [ox - b, yTop - b, zRear],
+        S3, S3, -S3,
+    );
+
+    // 3. Inner keywell top chamfers + front-inner cheek corner transitions
+    pushQuad(
+        [-ix - bi, yTop, zRailFront - bi],
+        [ix + bi, yTop, zRailFront - bi],
+        [ix, yTop - bi, zRailFront],
+        [-ix, yTop - bi, zRailFront],
+        0, S2, S2,
+    );
+    pushQuad(
+        [-ix - bi, yTop, zRailFront - bi],
+        [-ix - bi, yTop, zFront - b],
+        [-ix, yTop - bi, zFront - b],
+        [-ix, yTop - bi, zRailFront],
+        S2, S2, 0,
+    );
+    pushQuad(
+        [ix + bi, yTop, zRailFront - bi],
+        [ix + bi, yTop, zFront - b],
+        [ix, yTop - bi, zFront - b],
+        [ix, yTop - bi, zRailFront],
+        -S2, S2, 0,
+    );
+    pushTri(
+        [-ix - bi, yTop, zFront - b],
+        [-ix, yTop - bi, zFront - b],
+        [-ix, yTop - b, zFront],
+        S3, S3, S3,
+    );
+    pushTri(
+        [ix + bi, yTop, zFront - b],
+        [ix, yTop - b, zFront],
+        [ix, yTop - bi, zFront - b],
+        -S3, S3, S3,
+    );
+
+    // 4. Stepped-down front lip (seamless into cheeks at x = ±ix, zero side end-caps)
+    pushQuad(
+        [-ix, yLip, zLipBack],
+        [ix, yLip, zLipBack],
+        [ix, yLip, zFront - b],
+        [-ix, yLip, zFront - b],
+        0, 1, 0,
+    );
+    pushQuad(
+        [-ix, yLip, zFront - b],
+        [ix, yLip, zFront - b],
+        [ix, yLip - b, zFront],
+        [-ix, yLip - b, zFront],
+        0, S2, S2,
+    );
+
+    // 5. Unbroken front apron wall (single continuous lower band across full width + cheek upper fronts)
+    pushQuad(
+        [-ox + b, yBot, zFront],
+        [ox - b, yBot, zFront],
+        [ox - b, yLip - b, zFront],
+        [-ox + b, yLip - b, zFront],
+        0, 0, 1,
+    );
+    pushQuad(
+        [-ox + b, yLip - b, zFront],
+        [-ix, yLip - b, zFront],
+        [-ix, yTop - b, zFront],
+        [-ox + b, yTop - b, zFront],
+        0, 0, 1,
+    );
+    pushQuad(
+        [ix, yLip - b, zFront],
+        [ox - b, yLip - b, zFront],
+        [ox - b, yTop - b, zFront],
+        [ix, yTop - b, zFront],
+        0, 0, 1,
+    );
+
+    // Front vertical outer corner chamfers
+    pushQuad(
+        [-ox, yBot, zFront - b],
+        [-ox + b, yBot, zFront],
+        [-ox + b, yTop - b, zFront],
+        [-ox, yTop - b, zFront - b],
+        -S2, 0, S2,
+    );
+    pushQuad(
+        [ox - b, yBot, zFront],
+        [ox, yBot, zFront - b],
+        [ox, yTop - b, zFront - b],
+        [ox - b, yTop - b, zFront],
+        S2, 0, S2,
+    );
+
+    // 6. Inner keywell walls (terminate cleanly at yBedBot along keywell & yLip above front lip — zero internal walls)
+    pushQuad(
+        [-ix, yBedBot, zRailFront],
+        [ix, yBedBot, zRailFront],
+        [ix, yTop - bi, zRailFront],
+        [-ix, yTop - bi, zRailFront],
+        0, 0, 1,
+    );
+    // Left cheek inner wall (+X)
+    pushQuad(
+        [-ix, yBedBot, zRailFront],
+        [-ix, yBedBot, zLipBack],
+        [-ix, yTop - bi, zLipBack],
+        [-ix, yTop - bi, zRailFront],
+        1, 0, 0,
+    );
+    pushQuad(
+        [-ix, yLip, zLipBack],
+        [-ix, yLip, zFront - b],
+        [-ix, yTop - bi, zFront - b],
+        [-ix, yTop - bi, zLipBack],
+        1, 0, 0,
+    );
+    pushQuad(
+        [-ix, yLip, zFront - b],
+        [-ix, yLip - b, zFront],
+        [-ix, yTop - b, zFront],
+        [-ix, yTop - bi, zFront - b],
+        1, 0, 0,
+    );
+    // Right cheek inner wall (-X)
+    pushQuad(
+        [ix, yBedBot, zRailFront],
+        [ix, yBedBot, zLipBack],
+        [ix, yTop - bi, zLipBack],
+        [ix, yTop - bi, zRailFront],
+        -1, 0, 0,
+    );
+    pushQuad(
+        [ix, yLip, zLipBack],
+        [ix, yLip, zFront - b],
+        [ix, yTop - bi, zFront - b],
+        [ix, yTop - bi, zLipBack],
+        -1, 0, 0,
+    );
+    pushQuad(
+        [ix, yLip, zFront - b],
+        [ix, yLip - b, zFront],
+        [ix, yTop - b, zFront],
+        [ix, yTop - bi, zFront - b],
+        -1, 0, 0,
+    );
+
+    // 7. Outer back-facing exterior walls (culled by FrontSide from player cameras, watertight envelope)
+    pushQuad(
+        [-ox, yBot, zRear + b],
+        [-ox, yBot, zFront - b],
+        [-ox, yTop - b, zFront - b],
+        [-ox, yTop - b, zRear + b],
+        -1, 0, 0,
+    );
+    pushQuad(
+        [ox, yBot, zRear + b],
+        [ox, yBot, zFront - b],
+        [ox, yTop - b, zFront - b],
+        [ox, yTop - b, zRear + b],
+        1, 0, 0,
+    );
+    pushQuad(
+        [-ox + b, yBot, zRear],
+        [ox - b, yBot, zRear],
+        [ox - b, yTop - b, zRear],
+        [-ox + b, yTop - b, zRear],
+        0, 0, -1,
+    );
+    pushQuad(
+        [-ox, yBot, zRear + b],
+        [-ox + b, yBot, zRear],
+        [-ox + b, yTop - b, zRear],
+        [-ox, yTop - b, zRear + b],
+        -S2, 0, -S2,
+    );
+    pushQuad(
+        [ox - b, yBot, zRear],
+        [ox, yBot, zRear + b],
+        [ox, yTop - b, zRear + b],
+        [ox - b, yTop - b, zRear],
+        S2, 0, -S2,
+    );
+    pushQuad(
+        [-ix, yBot, zLipBack],
+        [ix, yBot, zLipBack],
+        [ix, yLip, zLipBack],
+        [-ix, yLip, zLipBack],
+        0, 0, -1,
+    );
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
+    geo.computeBoundingSphere();
+    return geo;
+}
+
+/**
  * Klementine-Style 60 FPS Three.js Piano Visualizer:
  *  - Pre-blurred static wallpaper backdrop with GPU crossfade + soft reactive rising chord light columns
  *  - Luminous adaptive 2-color palette automatically extracted from the wallpaper
@@ -526,6 +882,16 @@ export class Piano3DScene {
     private groundShadowTex: THREE.CanvasTexture;
     private groundShadowMat: THREE.MeshBasicMaterial;
     private feltMat: THREE.MeshStandardMaterial;
+    private crystalShellMat: THREE.MeshPhysicalMaterial;
+    private keybedBackplateMat: THREE.MeshStandardMaterial;
+    private ebonyKeybedMat: THREE.MeshStandardMaterial;
+    private ebonyRailMat: THREE.MeshStandardMaterial;
+    private ebonyFrameMat: THREE.MeshStandardMaterial;
+    private crystalTrimMat: THREE.MeshPhysicalMaterial;
+    private crystalTrimCoreMat: THREE.MeshBasicMaterial;
+    private crystalRimMat: THREE.MeshBasicMaterial;
+    private crystalSubtleRimMat: THREE.MeshBasicMaterial;
+    private chassisStyle: ChassisStyle;
 
     // HUD top fade-in clearance (px from top edge)
     private targetHudReservedPx = 62;
@@ -540,8 +906,12 @@ export class Piano3DScene {
     private rimLightL!: THREE.DirectionalLight;
     private rimLightR!: THREE.DirectionalLight;
 
-    // Shared procedural ivory / satin-ebony textures & pressed-key recessed sidewall shadow pool
+    // Shared procedural ivory / satin-ebony textures, pooled key geometries/materials & sidewall shadow pool
     private whiteTexCache = new Map<string, THREE.CanvasTexture>();
+    private whiteGeoCache = new Map<string, THREE.BufferGeometry>();
+    private blackGeo!: THREE.BufferGeometry;
+    private whiteBaseMat!: THREE.MeshPhysicalMaterial;
+    private blackBaseMat!: THREE.MeshPhysicalMaterial;
     private whiteRoughTex: THREE.CanvasTexture;
     private blackRoughTex: THREE.CanvasTexture;
     private sideShadowMesh!: THREE.InstancedMesh;
@@ -551,6 +921,7 @@ export class Piano3DScene {
 
     private chassisGroup = new THREE.Group();
     private keysGroup = new THREE.Group();
+    private keyPool = new Map<number, Key3D>();
     private keys: Key3D[] = [];
     private keyByMidi = new Map<number, Key3D>();
     private keyMeshes: THREE.Mesh[] = [];
@@ -562,6 +933,7 @@ export class Piano3DScene {
     private labelOrder: number[] = [];
     private labelMode: KeyLabelMode = "pc";
     private labelVisible = true;
+    private labelAtlasDirty = false;
     private currentLabels = new Map<number, string>();
     private pcLabels = new Map<number, string>();
     private shiftHeld = false;
@@ -602,6 +974,8 @@ export class Piano3DScene {
     private maxDur = 1;
     private lastCrowdScale = 1.0;
     private chordShimmer = 0;
+    private wakeWaveStart = -1;
+    private wakeWaveBurstMask = 0;
 
     private view: CameraView;
     private camCur: CamParams;
@@ -609,6 +983,8 @@ export class Piano3DScene {
 
     private raf = 0;
     private lastFrame = performance.now();
+    private lastRenderTs = 0;
+    private transcribing = false;
     private ro: ResizeObserver;
     private unsubNotes: () => void;
     private pointers = new Map<number, number>();
@@ -636,6 +1012,8 @@ export class Piano3DScene {
     private tmpCore = new THREE.Color();
     private tmpKeyTint = new THREE.Color();
     private tmpRestColor = new THREE.Color();
+    private tmpPalMix = 0;
+    private tmpPalLift = 0;
     private tmpKeyQuat = new THREE.Quaternion();
     private tmpSideQuat = new THREE.Quaternion();
     private tmpXAxis = new THREE.Vector3(1, 0, 0);
@@ -652,6 +1030,7 @@ export class Piano3DScene {
         layout: KeyboardLayout,
         opts: {
             view?: CameraView;
+            chassisStyle?: ChassisStyle;
             initialPalette?: AdaptivePalette;
             showLabels?: boolean;
             labels?: Map<number, string>;
@@ -660,6 +1039,7 @@ export class Piano3DScene {
         this.container = container;
         this.layout = layout;
         this.view = opts.view ?? "studio";
+        this.chassisStyle = opts.chassisStyle ?? "crystal";
         this.halfWidth = layout.whiteCount / 2;
         this.labelVisible = opts.showLabels ?? true;
 
@@ -680,14 +1060,17 @@ export class Piano3DScene {
                 age: 0,
                 duration: 1,
                 milestone: false,
+                tilt: 1,
             });
         }
 
-        // Native MSAA WebGL renderer — zero UnrealBloomPass, locked 60 FPS
+        // Native MSAA WebGL renderer — zero UnrealBloomPass, locked 60 FPS.
+        // alpha:true only so live GIF/video wallpapers can show through when the opaque backdrop quad is hidden;
+        // with the backdrop visible every pixel stays alpha=1 (identical look to the opaque canvas).
         this.renderer = new THREE.WebGLRenderer({
             antialias: true,
             powerPreference: "high-performance",
-            alpha: false,
+            alpha: true,
             stencil: false,
         });
         this.pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
@@ -769,6 +1152,105 @@ export class Piano3DScene {
             metalness: 0.04,
             emissive: new THREE.Color(0x28050b),
             emissiveIntensity: 0.25,
+        });
+
+        // Persistent chassis materials (reused across 61/76/88 layout & chassis switches — zero shader recompiles)
+        this.keybedBackplateMat = new THREE.MeshStandardMaterial({
+            color: 0x0b1019,
+            roughness: 0.78,
+            metalness: 0.06,
+            envMapIntensity: 0.52,
+        });
+        this.crystalShellMat = new THREE.MeshPhysicalMaterial({
+            color: 0xf0f8ff,
+            transparent: true,
+            opacity: 0.35,
+            roughness: 0.16,
+            metalness: 0.04,
+            clearcoat: 1.0,
+            clearcoatRoughness: 0.07,
+            reflectivity: 0.92,
+            ior: 1.46,
+            envMapIntensity: 1.25,
+            side: THREE.FrontSide,
+            depthWrite: false,
+        });
+        this.ebonyKeybedMat = new THREE.MeshStandardMaterial({
+            color: 0x040508,
+            roughness: 0.96,
+            metalness: 0,
+        });
+        this.ebonyRailMat = new THREE.MeshStandardMaterial({
+            color: 0x161922,
+            roughness: 0.24,
+            metalness: 0.22,
+            envMapIntensity: 1.28,
+        });
+        this.ebonyFrameMat = new THREE.MeshStandardMaterial({
+            color: 0x10131a,
+            roughness: 0.30,
+            metalness: 0.20,
+            envMapIntensity: 1.05,
+        });
+
+        // Persistent key prototype materials & black-key geometry (pooled across 61/76/88 switches)
+        this.blackGeo = this.blackKeyGeometry();
+        this.whiteBaseMat = new THREE.MeshPhysicalMaterial({
+            color: WHITE_IVORY_BASE,
+            roughness: 1.0,
+            roughnessMap: this.whiteRoughTex,
+            metalness: 0.0,
+            clearcoat: 0.28,
+            clearcoatRoughness: 0.22,
+            envMapIntensity: 0.92,
+            vertexColors: true,
+        });
+        this.blackBaseMat = new THREE.MeshPhysicalMaterial({
+            color: BLACK_EBONY_BASE,
+            roughness: 1.0,
+            roughnessMap: this.blackRoughTex,
+            metalness: 0.08,
+            clearcoat: 0.48,
+            clearcoatRoughness: 0.19,
+            envMapIntensity: 1.48,
+            vertexColors: true,
+        });
+
+        // Adaptive translucent crystal light-trim (replaces crimson felt in crystal chassis mode)
+        this.crystalTrimMat = new THREE.MeshPhysicalMaterial({
+            color: 0xf0f8ff,
+            transparent: true,
+            opacity: 0.56,
+            roughness: 0.14,
+            metalness: 0.04,
+            clearcoat: 1.0,
+            clearcoatRoughness: 0.06,
+            reflectivity: 0.94,
+            ior: 1.46,
+            envMapIntensity: 1.32,
+            emissive: new THREE.Color(initPal.accentHex),
+            emissiveIntensity: 0.28,
+            side: THREE.FrontSide,
+            depthWrite: false,
+        });
+        this.crystalTrimCoreMat = new THREE.MeshBasicMaterial({
+            color: 0xf6fbff,
+            transparent: true,
+            opacity: 0.50,
+            depthWrite: false,
+        });
+        // Crisp slim specular bevel highlights along ONLY the outer crystal silhouette
+        this.crystalRimMat = new THREE.MeshBasicMaterial({
+            color: 0xf6fbff,
+            transparent: true,
+            opacity: 0.42,
+            depthWrite: false,
+        });
+        this.crystalSubtleRimMat = new THREE.MeshBasicMaterial({
+            color: 0xf0f8ff,
+            transparent: true,
+            opacity: 0.30,
+            depthWrite: false,
         });
 
         // High-contrast, large, razor-sharp 2048px keycap label atlas
@@ -907,37 +1389,195 @@ export class Piano3DScene {
         this.rimLightL.color.copy(this.curPalette.left);
         this.rimLightR.color.copy(this.curPalette.right);
 
+        // Sync translucent crystal light-trim & beveled glass rim accents with active wallpaper accent
+        this.crystalTrimMat.color.copy(CRYSTAL_BASE_TINT).lerp(this.curPalette.accent, 0.46);
+        this.crystalTrimMat.emissive.copy(this.curPalette.accent);
+        this.crystalTrimCoreMat.color.copy(this.curPalette.accent).lerp(KEY_TINT_LIFT, 0.56);
+        this.crystalRimMat.color.copy(CRYSTAL_RIM_WHITE).lerp(this.curPalette.accent, 0.14);
+        this.crystalSubtleRimMat.color.copy(CRYSTAL_BASE_TINT).lerp(this.curPalette.accent, 0.16);
+
         const bu = this.backdropMat.uniforms;
         bu.uGlowLeft.value.copy(this.curPalette.left);
         bu.uGlowRight.value.copy(this.curPalette.right);
+
+        this.particles.setPalette(this.curPalette);
+    }
+
+    private computeParticlePalette(midi: number, hand?: 0 | 1) {
+        if (hand !== undefined) {
+            if (hand === 1) {
+                this.tmpPalMix = 0;
+                this.tmpPalLift = Math.max(0, Math.min(1, (midi - 28) / 40)) * 0.22;
+            } else {
+                this.tmpPalMix = 1;
+                this.tmpPalLift = Math.max(0, Math.min(1, (midi - 54) / 40)) * 0.22;
+            }
+            return;
+        }
+        const rawT = Math.max(0, Math.min(1, (midi - 36) / (86 - 36)));
+        let s = rawT * rawT * (3 - 2 * rawT);
+        if (this.chordShimmer > 0.001) {
+            s = Math.max(0, Math.min(1, s + Math.sin(midi * 2.0943951) * 0.06 * this.chordShimmer));
+        }
+        this.tmpPalMix = s;
+        this.tmpPalLift = Math.min(1, s * 0.22 + this.chordShimmer * 0.1);
     }
 
     private buildChassis() {
-        const preserve = new Set<THREE.Material>([this.groundShadowMat, this.feltMat]);
+        const preserve = new Set<THREE.Material>([
+            this.groundShadowMat,
+            this.feltMat,
+            this.keybedBackplateMat,
+            this.crystalShellMat,
+            this.ebonyKeybedMat,
+            this.ebonyRailMat,
+            this.ebonyFrameMat,
+            this.crystalTrimMat,
+            this.crystalTrimCoreMat,
+            this.crystalRimMat,
+            this.crystalSubtleRimMat,
+        ]);
         disposeObjectTree(this.chassisGroup, preserve);
 
         const hw = this.halfWidth;
 
-        const keybedMat = new THREE.MeshStandardMaterial({
-            color: 0x040508,
-            roughness: 0.96,
-            metalness: 0,
-        });
+        // Ultra-soft ambient contact shadow right behind the rail
+        this.groundShadowMat.opacity = this.chassisStyle === "crystal" ? 0.45 : 1.0;
+        const shadowGeo = new THREE.PlaneGeometry(hw * 2 + 3.2, 1.5);
+        shadowGeo.rotateX(-Math.PI / 2);
+        const shadowMesh = new THREE.Mesh(shadowGeo, this.groundShadowMat);
+        shadowMesh.position.set(0, DECK_Y - 0.05, -0.10 - RAIL_DEPTH - 0.62);
+        shadowMesh.renderOrder = 1;
+        this.chassisGroup.add(shadowMesh);
 
-        const railMat = new THREE.MeshStandardMaterial({
-            color: 0x161922,
-            roughness: 0.24,
-            metalness: 0.22,
-            envMapIntensity: 1.28,
-        });
+        if (this.chassisStyle === "crystal") {
+            const ox = hw + 0.92;
+            const ix = hw + 0.02;
+            const zRear = -0.10 - RAIL_DEPTH;
+            const zRailFront = -0.11;
+            const zLipBack = WHITE_L + 0.02;
+            const zFront = WHITE_L + 0.44;
+            const yTop = DECK_Y;
+            const yLip = 0.03;
+            const yBedBot = -0.07;
+            const yBot = -0.68;
+            const bevelOuter = 0.048;
+            const bevelInner = 0.024;
 
-        const frameMat = new THREE.MeshStandardMaterial({
-            color: 0x10131a,
-            roughness: 0.30,
-            metalness: 0.20,
-            envMapIntensity: 1.05,
-        });
+            // Opaque dark-frosted keybed backplate sized precisely to sit flush beneath the
+            // white/black key footprint (recessed inward from crystal cheeks & front lip so no
+            // dark edge juts into the translucent border, while sealing every key gap and rear slit).
+            const backplateW = hw * 2 - 0.06; // recessed 0.05 inward from inner cheek edge (±(hw + 0.02))
+            const bedRearZ = -0.105;
+            const bedFrontZ = WHITE_L - 0.10; // recessed cleanly under white key front undercut (6.104)
+            const bedFloorDepth = bedFrontZ - bedRearZ;
+            const bedFloorH = 0.06; // y ∈ [-0.07, -0.01]
 
+            const bedFloor = new THREE.Mesh(
+                new THREE.BoxGeometry(backplateW, bedFloorH, bedFloorDepth),
+                this.keybedBackplateMat,
+            );
+            bedFloor.position.set(0, -0.01 - bedFloorH * 0.5, (bedRearZ + bedFrontZ) * 0.5);
+            bedFloor.renderOrder = 0;
+            this.chassisGroup.add(bedFloor);
+
+            // Rear vertical keybed riser extending cleanly behind white & black key rear ends (z = 0)
+            // up to WHITE_H so zero background wallpaper bleeds through gaps behind/beside black keys.
+            const rearRiserDepth = 0.09; // z ∈ [-0.105, -0.015], 0.015 clear of keys at z = 0
+            const rearRiserH = WHITE_H + 0.01; // y ∈ [-0.01, WHITE_H]
+            const bedRearRiser = new THREE.Mesh(
+                new THREE.BoxGeometry(backplateW, rearRiserH, rearRiserDepth),
+                this.keybedBackplateMat,
+            );
+            bedRearRiser.position.set(0, -0.01 + rearRiserH * 0.5, bedRearZ + rearRiserDepth * 0.5);
+            bedRearRiser.renderOrder = 0;
+            this.chassisGroup.add(bedRearRiser);
+
+            // Monolithic frosted ice-white crystal outer frame (NO MeshPhysicalMaterial.transmission —
+            // preserves live DOM GIF/video backdrop at locked 60 FPS with zero coplanar overlap or internal seams).
+            const crystalFrame = new THREE.Mesh(
+                createCrystalFrameGeometry(
+                    ox,
+                    ix,
+                    zRear,
+                    zRailFront,
+                    zLipBack,
+                    zFront,
+                    yTop,
+                    yLip,
+                    yBedBot,
+                    yBot,
+                    bevelOuter,
+                    bevelInner,
+                ),
+                this.crystalShellMat,
+            );
+            crystalFrame.renderOrder = 2;
+            this.chassisGroup.add(crystalFrame);
+
+            // Adaptive crystal light-trim seated cleanly ON TOP OF the inner keybed edge (y = WHITE_H..DECK_Y)
+            // with 0.014 clearance behind z = 0 so it never clips or detaches the rear of the black keys.
+            const trimH = Math.max(0.06, yTop - WHITE_H - 0.002);
+            const trimDepth = 0.092;
+            const trimZ = bedRearZ + trimDepth * 0.5;
+            const crystalTrim = new THREE.Mesh(
+                new RoundedBoxGeometry(hw * 2 + 0.02, trimH, trimDepth, 2, 0.018),
+                this.crystalTrimMat,
+            );
+            crystalTrim.position.set(0, WHITE_H + trimH * 0.5, trimZ);
+            crystalTrim.renderOrder = 3;
+            this.chassisGroup.add(crystalTrim);
+
+            const trimCore = new THREE.Mesh(
+                new THREE.BoxGeometry(hw * 2 - 0.04, 0.016, 0.026),
+                this.crystalTrimCoreMat,
+            );
+            trimCore.position.set(0, WHITE_H + trimH - 0.002, trimZ + 0.004);
+            trimCore.renderOrder = 4;
+            this.chassisGroup.add(trimCore);
+
+            // Crisp slim specular bevel lines strictly along the OUTER silhouette only (zero internal seams)
+            const rimW = 0.024;
+            const rimThick = 0.018;
+            const outerSpanX = (ox - bevelOuter) * 2 - rimW;
+            const outerSpanZ = zFront - zRear - bevelOuter * 2;
+            const outerCenterZ = (zRear + zFront) * 0.5;
+            const cheekFrontRimW = ox - bevelOuter - rimW * 0.5 - (ix + bevelInner);
+            const cheekFrontRimX = (ox - bevelOuter - rimW * 0.5 + (ix + bevelInner)) * 0.5;
+
+            const rearSilhouetteRim = new THREE.Mesh(
+                new THREE.BoxGeometry(outerSpanX, rimThick, rimW),
+                this.crystalSubtleRimMat,
+            );
+            rearSilhouetteRim.position.set(0, yTop + 0.002, zRear + bevelOuter);
+            rearSilhouetteRim.renderOrder = 4;
+            this.chassisGroup.add(rearSilhouetteRim);
+
+            const cheekOuterRimGeo = new THREE.BoxGeometry(rimW, rimThick, outerSpanZ);
+            const cheekFrontRimGeo = new THREE.BoxGeometry(cheekFrontRimW, rimThick, rimW);
+            for (const s of [-1, 1]) {
+                const outerRim = new THREE.Mesh(cheekOuterRimGeo, this.crystalRimMat);
+                outerRim.position.set(s * (ox - bevelOuter), yTop + 0.002, outerCenterZ);
+                outerRim.renderOrder = 4;
+                this.chassisGroup.add(outerRim);
+
+                const frontRim = new THREE.Mesh(cheekFrontRimGeo, this.crystalRimMat);
+                frontRim.position.set(s * cheekFrontRimX, yTop + 0.002, zFront - bevelOuter);
+                frontRim.renderOrder = 4;
+                this.chassisGroup.add(frontRim);
+            }
+
+            const lipFrontRim = new THREE.Mesh(
+                new THREE.BoxGeometry(ix * 2, rimThick, rimW),
+                this.crystalRimMat,
+            );
+            lipFrontRim.position.set(0, yLip + 0.002, zFront - bevelOuter);
+            lipFrontRim.renderOrder = 4;
+            this.chassisGroup.add(lipFrontRim);
+            return;
+        }
+
+        // Classic satin-black 'ebony' chassis & crimson felt strip (reuses persistent materials)
         // Crimson felt strip behind keys that catches warm radial key light spill
         const felt = new THREE.Mesh(new THREE.BoxGeometry(hw * 2 + 0.14, 0.20, 0.18), this.feltMat);
         felt.position.set(0, WHITE_H - 0.01, -0.07);
@@ -946,21 +1586,13 @@ export class Piano3DScene {
         // Slim dark satin top contact rail
         const topRail = new THREE.Mesh(
             new RoundedBoxGeometry(hw * 2 + 1.84, 1.10, RAIL_DEPTH, 4, 0.11),
-            railMat,
+            this.ebonyRailMat,
         );
         topRail.position.set(0, DECK_Y - 0.55, -0.10 - RAIL_DEPTH * 0.5);
         this.chassisGroup.add(topRail);
 
-        // Ultra-soft ambient contact shadow right behind the rail (no dark band across Estudio wallpaper)
-        const shadowGeo = new THREE.PlaneGeometry(hw * 2 + 3.2, 1.5);
-        shadowGeo.rotateX(-Math.PI / 2);
-        const shadowMesh = new THREE.Mesh(shadowGeo, this.groundShadowMat);
-        shadowMesh.position.set(0, DECK_Y - 0.05, -0.10 - RAIL_DEPTH - 0.62);
-        shadowMesh.renderOrder = 1;
-        this.chassisGroup.add(shadowMesh);
-
         // Recessed pitch-black keybed
-        const bed = new THREE.Mesh(new THREE.BoxGeometry(hw * 2 + 0.36, 0.44, WHITE_L + 0.52), keybedMat);
+        const bed = new THREE.Mesh(new THREE.BoxGeometry(hw * 2 + 0.36, 0.44, WHITE_L + 0.52), this.ebonyKeybedMat);
         bed.position.set(0, -0.23, WHITE_L * 0.5);
         this.chassisGroup.add(bed);
 
@@ -968,7 +1600,7 @@ export class Piano3DScene {
         const cheekLen = WHITE_L + RAIL_DEPTH + 0.54;
         const cheekGeo = new RoundedBoxGeometry(0.88, 1.42, cheekLen, 4, 0.12);
         for (const s of [-1, 1]) {
-            const cheek = new THREE.Mesh(cheekGeo, frameMat);
+            const cheek = new THREE.Mesh(cheekGeo, this.ebonyFrameMat);
             cheek.position.set(s * (hw + 0.48), 0.24, (WHITE_L + 0.40 - (RAIL_DEPTH + 0.12)) * 0.5);
             this.chassisGroup.add(cheek);
         }
@@ -976,14 +1608,14 @@ export class Piano3DScene {
         // Front keyslip
         const keyslip = new THREE.Mesh(
             new RoundedBoxGeometry(hw * 2 + 1.84, 0.66, 0.44, 4, 0.11),
-            frameMat,
+            this.ebonyFrameMat,
         );
         keyslip.position.set(0, -0.30, WHITE_L + 0.24);
         this.chassisGroup.add(keyslip);
 
         const base = new THREE.Mesh(
             new THREE.BoxGeometry(hw * 2 + 1.88, 1.8, WHITE_L + RAIL_DEPTH + 0.68),
-            frameMat,
+            this.ebonyFrameMat,
         );
         base.position.set(0, -1.36, (WHITE_L + 0.38 - RAIL_DEPTH) * 0.5);
         this.chassisGroup.add(base);
@@ -999,9 +1631,9 @@ export class Piano3DScene {
         return tex;
     }
 
-    private whiteKeyGeometry(cutL: number, cutR: number, cache: Map<string, THREE.BufferGeometry>) {
+    private whiteKeyGeometry(cutL: number, cutR: number) {
         const id = `${cutL.toFixed(3)}|${cutR.toFixed(3)}`;
-        const hit = cache.get(id);
+        const hit = this.whiteGeoCache.get(id);
         if (hit) return hit;
 
         const bs = 0.022;
@@ -1109,7 +1741,7 @@ export class Piano3DScene {
         uv.needsUpdate = true;
         g.setAttribute("color", new THREE.BufferAttribute(colors, 3));
         g.computeBoundingSphere();
-        cache.set(id, g);
+        this.whiteGeoCache.set(id, g);
         return g;
     }
 
@@ -1184,8 +1816,6 @@ export class Piano3DScene {
     }
 
     private buildKeys() {
-        const preserve = new Set<THREE.Material>([this.labelMat, this.blackLabelMat]);
-        disposeObjectTree(this.keysGroup, preserve);
         this.keys = [];
         this.keyByMidi.clear();
         this.keyMeshes = [];
@@ -1194,36 +1824,15 @@ export class Piano3DScene {
         const { layout } = this;
         const N = layout.whiteCount;
         const hw = this.halfWidth;
-        const cache = new Map<string, THREE.BufferGeometry>();
-        const blackGeo = this.blackKeyGeometry();
-
-        const whiteBase = new THREE.MeshPhysicalMaterial({
-            color: WHITE_IVORY_BASE,
-            roughness: 1.0,
-            roughnessMap: this.whiteRoughTex,
-            metalness: 0.0,
-            clearcoat: 0.28,
-            clearcoatRoughness: 0.22,
-            envMapIntensity: 0.92,
-            vertexColors: true,
-        });
-        const blackBase = new THREE.MeshPhysicalMaterial({
-            color: BLACK_EBONY_BASE,
-            roughness: 1.0,
-            roughnessMap: this.blackRoughTex,
-            metalness: 0.08,
-            clearcoat: 0.48,
-            clearcoatRoughness: 0.19,
-            envMapIntensity: 1.48,
-            vertexColors: true,
-        });
+        const is88 = layout.keys.length >= 80;
+        const blackLabelScaleX = is88 ? 0.33 / 0.36 : 1;
+        const blackLabelScaleZ = is88 ? 0.42 / 0.46 : 1;
 
         const centerOf = (m: number) => {
             const k = layout.byMidi.get(m);
             return k ? (k.x + k.w / 2) * N - hw : null;
         };
 
-        let cellIdx = 0;
         const applyCellUV = (geo: THREE.PlaneGeometry, cell: number) => {
             const cx = cell % LABEL_GRID;
             const cy = Math.floor(cell / LABEL_GRID);
@@ -1233,7 +1842,20 @@ export class Piano3DScene {
             }
         };
 
-        const is88 = layout.keys.length >= 80;
+        // Hide pooled keys outside the active layout range without destroying their materials/geometries
+        this.keyPool.forEach((pooled, midi) => {
+            if (!layout.byMidi.has(midi)) {
+                pooled.group.visible = false;
+                pooled.angle = 0;
+                pooled.level = 0;
+                pooled.flash = 0;
+                pooled.emberAccum = 0;
+                pooled.mistAccum = 0;
+                pooled.group.rotation.x = 0;
+                pooled.group.position.y = pooled.black ? BLACK_Y : 0;
+            }
+        });
+
         for (const k of layout.keys) {
             const xNorm = k.x + k.w / 2;
             const x = xNorm * N - hw;
@@ -1241,98 +1863,132 @@ export class Piano3DScene {
             const edgeDist = (xNorm - 0.5) * 2;
             const restShade = 1.0 - 0.125 * edgeDist * edgeDist;
 
-            const group = new THREE.Group();
-            let mesh: THREE.Mesh;
-            let mat: THREE.MeshPhysicalMaterial;
-            let label: THREE.Mesh | null = null;
-            let labelMat: THREE.MeshBasicMaterial | null = null;
+            let cutL = 0;
+            let cutR = 0;
+            let cutKey = "";
             let hasLeftBlack = false;
             let hasRightBlack = false;
-            const cell = cellIdx++;
-
-            if (k.black) {
-                mat = blackBase.clone();
-                mesh = new THREE.Mesh(blackGeo, mat);
-                group.position.set(x, BLACK_Y, 0);
-
-                // Cleanly centered inside the black key's flat satin crown
-                const lg = new THREE.PlaneGeometry(is88 ? 0.33 : 0.36, is88 ? 0.42 : 0.46);
-                applyCellUV(lg, cell);
-                lg.rotateX(-Math.PI / 2);
-                labelMat = this.blackLabelMat.clone();
-                label = new THREE.Mesh(lg, labelMat);
-                label.position.set(0, BLACK_H + 0.006, BLACK_L - 0.88);
-                label.renderOrder = 2;
-                label.visible = this.labelVisible;
-                group.add(label);
-            } else {
+            if (!k.black) {
                 const lb = layout.byMidi.get(k.midi - 1);
                 const rb = layout.byMidi.get(k.midi + 1);
                 const half = (k.w * N) / 2;
-                let cutL = -half;
-                let cutR = half;
+                cutL = -half;
+                cutR = half;
                 hasLeftBlack = !!lb?.black;
                 hasRightBlack = !!rb?.black;
                 if (lb?.black) cutL = (centerOf(lb.midi) ?? 0) + (lb.w * N) / 2 + 0.052 - x;
                 if (rb?.black) cutR = (centerOf(rb.midi) ?? 0) - (rb.w * N) / 2 - 0.052 - x;
-                mat = whiteBase.clone();
-                mat.map = this.getWhiteKeyTexture(cutL, cutR);
-                mesh = new THREE.Mesh(this.whiteKeyGeometry(cutL, cutR, cache), mat);
-                group.position.set(x, 0, 0);
+                cutKey = `${cutL.toFixed(3)}|${cutR.toFixed(3)}`;
+            }
 
-                // Large, unmistakable white-key label plane
-                const lg = new THREE.PlaneGeometry(0.78, 0.78);
-                applyCellUV(lg, cell);
-                lg.rotateX(-Math.PI / 2);
-                label = new THREE.Mesh(lg, this.labelMat);
-                label.position.set(0, WHITE_H + 0.005, WHITE_L - 0.96);
-                label.renderOrder = 2;
-                label.visible = this.labelVisible;
-                group.add(label);
+            let key = this.keyPool.get(k.midi);
+            if (key) {
+                key.x = x;
+                key.xNorm = xNorm;
+                key.restShade = restShade;
+                key.hasLeftBlack = hasLeftBlack;
+                key.hasRightBlack = hasRightBlack;
+                key.group.position.x = x;
+                key.group.visible = true;
+
+                if (key.black) {
+                    if (key.label) {
+                        key.label.scale.set(blackLabelScaleX, 1, blackLabelScaleZ);
+                        key.label.visible = this.labelVisible;
+                    }
+                } else if (key.cutKey !== cutKey) {
+                    key.cutKey = cutKey;
+                    key.mesh.geometry = this.whiteKeyGeometry(cutL, cutR);
+                    key.mat.map = this.getWhiteKeyTexture(cutL, cutR);
+                    key.mat.needsUpdate = true;
+                }
+                if (!key.black && key.label) {
+                    key.label.visible = this.labelVisible;
+                }
+            } else {
+                // Fixed atlas cell per MIDI key (21..108 -> 0..87 in 10x10 grid): never rebuild UVs on layout change
+                const cell = Math.max(0, Math.min(LABEL_GRID * LABEL_GRID - 1, k.midi - 21));
+                const group = new THREE.Group();
+                let mesh: THREE.Mesh;
+                let mat: THREE.MeshPhysicalMaterial;
+                let label: THREE.Mesh | null = null;
+                let labelMat: THREE.MeshBasicMaterial | null = null;
+
+                if (k.black) {
+                    mat = this.blackBaseMat.clone();
+                    mesh = new THREE.Mesh(this.blackGeo, mat);
+                    group.position.set(x, BLACK_Y, 0);
+
+                    // Cleanly centered inside the black key's flat satin crown
+                    const lg = new THREE.PlaneGeometry(0.36, 0.46);
+                    applyCellUV(lg, cell);
+                    lg.rotateX(-Math.PI / 2);
+                    labelMat = this.blackLabelMat.clone();
+                    label = new THREE.Mesh(lg, labelMat);
+                    label.scale.set(blackLabelScaleX, 1, blackLabelScaleZ);
+                    label.position.set(0, BLACK_H + 0.006, BLACK_L - 0.88);
+                    label.renderOrder = 2;
+                    label.visible = this.labelVisible;
+                    group.add(label);
+                } else {
+                    mat = this.whiteBaseMat.clone();
+                    mat.map = this.getWhiteKeyTexture(cutL, cutR);
+                    mesh = new THREE.Mesh(this.whiteKeyGeometry(cutL, cutR), mat);
+                    group.position.set(x, 0, 0);
+
+                    // Large, unmistakable white-key label plane
+                    const lg = new THREE.PlaneGeometry(0.78, 0.78);
+                    applyCellUV(lg, cell);
+                    lg.rotateX(-Math.PI / 2);
+                    label = new THREE.Mesh(lg, this.labelMat);
+                    label.position.set(0, WHITE_H + 0.005, WHITE_L - 0.96);
+                    label.renderOrder = 2;
+                    label.visible = this.labelVisible;
+                    group.add(label);
+                }
+
+                mesh.userData.midi = k.midi;
+                group.add(mesh);
+                this.keysGroup.add(group);
+
+                const color = resolveAdaptiveNoteColor(new THREE.Color(), this.curPalette, k.midi);
+                mat.emissive.copy(color);
+                mat.emissiveIntensity = 0;
+
+                key = {
+                    midi: k.midi,
+                    black: k.black,
+                    x,
+                    xNorm,
+                    length: k.black ? BLACK_L : WHITE_L,
+                    pressAngle: k.black ? PRESS_ANGLE_BLACK : PRESS_ANGLE_WHITE,
+                    restShade,
+                    hasLeftBlack,
+                    hasRightBlack,
+                    cutKey,
+                    group,
+                    mesh,
+                    mat,
+                    label,
+                    labelMat,
+                    angle: 0,
+                    level: 0,
+                    flash: 0,
+                    activeHand: undefined,
+                    emberAccum: 0,
+                    mistAccum: 0,
+                    color,
+                };
+                this.keyPool.set(k.midi, key);
             }
 
             this.labelOrder.push(k.midi);
-            mesh.userData.midi = k.midi;
-            group.add(mesh);
-            this.keysGroup.add(group);
-
-            const color = resolveAdaptiveNoteColor(new THREE.Color(), this.curPalette, k.midi);
-            mat.emissive.copy(color);
-            mat.emissiveIntensity = 0;
-
-            const key: Key3D = {
-                midi: k.midi,
-                black: k.black,
-                x,
-                xNorm,
-                length: k.black ? BLACK_L : WHITE_L,
-                pressAngle: k.black ? PRESS_ANGLE_BLACK : PRESS_ANGLE_WHITE,
-                restShade,
-                hasLeftBlack,
-                hasRightBlack,
-                group,
-                mesh,
-                mat,
-                label,
-                labelMat,
-                angle: 0,
-                vel: 0,
-                level: 0,
-                flash: 0,
-                activeHand: undefined,
-                emberAccum: 0,
-                mistAccum: 0,
-                color,
-            };
             this.keys.push(key);
             this.keyByMidi.set(k.midi, key);
-            this.keyMeshes.push(mesh);
+            this.keyMeshes.push(key.mesh);
         }
 
-        whiteBase.dispose();
-        blackBase.dispose();
-
-        if (this.currentLabels.size) this.redrawLabelAtlas();
+        if (this.currentLabels.size) this.labelAtlasDirty = true;
     }
 
     private buildNotesAndGlows() {
@@ -1400,6 +2056,22 @@ export class Piano3DScene {
     // PUBLIC API
     // =========================================================================
 
+    private applyPaletteImmediate(palette: AdaptivePalette) {
+        copyPaletteInto(this.tgtPalette, palette);
+        copyPaletteInto(this.curPalette, palette);
+        this.syncAdaptiveLighting();
+        for (let i = 0; i < this.keys.length; i++) {
+            const k = this.keys[i];
+            resolveAdaptiveNoteColor(
+                k.color,
+                this.curPalette,
+                k.midi,
+                k.activeHand,
+                k.activeHand === undefined ? this.chordShimmer : 0,
+            );
+        }
+    }
+
     setWallpaper(canvas: HTMLCanvasElement, palette: AdaptivePalette, aspect = 16 / 9) {
         const nextTex = new THREE.CanvasTexture(canvas);
         nextTex.colorSpace = THREE.SRGBColorSpace;
@@ -1420,7 +2092,26 @@ export class Piano3DScene {
         this.bgMix = 0.0;
         bu.uMix.value = 0.0;
 
-        copyPaletteInto(this.tgtPalette, palette);
+        this.applyPaletteImmediate(palette);
+    }
+
+    /**
+     * Live (DOM-rendered) GIF/video wallpaper mode: hides the opaque pre-blurred backdrop quad and clears to
+     * transparent so the animated `<img>`/`<video>` behind the canvas shows through. Lighting/materials untouched.
+     */
+    setLiveBackdrop(enabled: boolean) {
+        this.backdropMesh.visible = !enabled;
+        this.renderer.setClearColor(0x0c0e16, enabled ? 0 : 1);
+    }
+
+    /** Immediately applies an externally extracted adaptive palette (live images/GIFs/videos) to notes, keys & particles. */
+    setAdaptivePalette(palette: AdaptivePalette) {
+        this.applyPaletteImmediate(palette);
+    }
+
+    /** Clears any custom adaptive palette override and immediately applies a built-in preset's canonical palette. */
+    resetPresetPalette(palette: AdaptivePalette) {
+        this.applyPaletteImmediate(palette);
     }
 
     setHudReservedPx(px: number) {
@@ -1434,13 +2125,36 @@ export class Piano3DScene {
         }
     }
 
+    /**
+     * Triggers a lightweight sweeping adaptive-light ripple across 7 center keys
+     * as the welcome intro clears (purely visual, zero timers or audio).
+     */
+    triggerWakeUpWave() {
+        this.wakeWaveStart = performance.now() / 1000;
+        this.wakeWaveBurstMask = 0;
+    }
+
+    setTranscribing(active: boolean) {
+        if (this.transcribing === active) return;
+        this.transcribing = active;
+        if (!active) {
+            this.lastFrame = performance.now();
+            this.lastRenderTs = 0;
+        }
+    }
+
     setLayout(layout: KeyboardLayout) {
         if (layout.lo === this.layout.lo && layout.hi === this.layout.hi) return;
         this.layout = layout;
         this.halfWidth = layout.whiteCount / 2;
 
-        this.pointers.forEach(m => noteBus.noteOff(m));
-        this.pointers.clear();
+        // Only release active pointer presses for keys no longer present in the new range
+        this.pointers.forEach((m, pointerId) => {
+            if (!layout.byMidi.has(m)) {
+                noteBus.noteOff(m);
+                this.pointers.delete(pointerId);
+            }
+        });
 
         this.syncStudioLightBounds();
         this.buildChassis();
@@ -1452,10 +2166,21 @@ export class Piano3DScene {
             top: this.solveCam("top"),
         };
         this.syncParticleMetrics();
+
+        // Immediately re-bind active falling notes to the new key X-positions (zero blank frame)
+        this.updateCamera(0);
+        this.updateNotes(player.song, player.time, performance.now() / 1000);
     }
 
     setView(view: CameraView) {
         this.view = view;
+    }
+
+    setChassisStyle(style: ChassisStyle) {
+        if (this.chassisStyle === style) return;
+        this.chassisStyle = style;
+        this.buildChassis();
+        this.syncAdaptiveLighting();
     }
 
     setLabelsVisible(on: boolean) {
@@ -1465,7 +2190,7 @@ export class Piano3DScene {
 
     setLabels(labels: Map<number, string>) {
         this.currentLabels = labels;
-        this.redrawLabelAtlas();
+        this.labelAtlasDirty = true;
     }
 
     /** Strips cramped ⇧ prefix from black-key PC labels so only the crisp single character renders. */
@@ -1476,6 +2201,7 @@ export class Piano3DScene {
 
     /**
      * Crisp, large, bold high-contrast keycap typography rendered onto a 2048x2048 atlas.
+     * Uses fixed MIDI-indexed cells (midi - 21) so 61/76/88 switches never rebuild label UVs.
      */
     private redrawLabelAtlas() {
         const ctx = this.labelCanvas.getContext("2d")!;
@@ -1485,14 +2211,16 @@ export class Piano3DScene {
         ctx.fillStyle = "#ffffff";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        this.labelOrder.forEach((midi, i) => {
+        for (let idx = 0; idx < this.labelOrder.length; idx++) {
+            const midi = this.labelOrder[idx];
             const raw = this.currentLabels.get(midi);
-            if (!raw) return;
+            if (!raw) continue;
             const isBlack = this.keyByMidi.get(midi)?.black ?? false;
             const txt = this.formatKeycapText(raw, isBlack);
-            if (!txt) return;
-            const cx = (i % LABEL_GRID) * cell + cell / 2;
-            const cy = Math.floor(i / LABEL_GRID) * cell + cell / 2;
+            if (!txt) continue;
+            const cellIdx = Math.max(0, Math.min(LABEL_GRID * LABEL_GRID - 1, midi - 21));
+            const cx = (cellIdx % LABEL_GRID) * cell + cell / 2;
+            const cy = Math.floor(cellIdx / LABEL_GRID) * cell + cell / 2;
             const n = txt.length;
             let size: number;
             let maxW: number;
@@ -1521,7 +2249,7 @@ export class Piano3DScene {
             }
             ctx.font = `700 ${size}px Inter, ui-sans-serif, system-ui, sans-serif`;
             ctx.fillText(txt, cx, cy + 2, maxW);
-        });
+        }
         this.labelTex.needsUpdate = true;
     }
 
@@ -1529,7 +2257,7 @@ export class Piano3DScene {
         const modeChanged = this.labelMode !== mode;
         this.labelMode = mode;
         this.pcLabels = pcLabels;
-        if (modeChanged && this.currentLabels.size) this.redrawLabelAtlas();
+        if (modeChanged && this.currentLabels.size) this.labelAtlasDirty = true;
     }
 
     dispose() {
@@ -1567,6 +2295,23 @@ export class Piano3DScene {
             if (m) (Array.isArray(m) ? m : [m]).forEach(x => mats.add(x));
             if ((o as THREE.InstancedMesh).isInstancedMesh) (o as THREE.InstancedMesh).dispose();
         });
+        mats.add(this.groundShadowMat);
+        mats.add(this.feltMat);
+        mats.add(this.keybedBackplateMat);
+        mats.add(this.crystalShellMat);
+        mats.add(this.ebonyKeybedMat);
+        mats.add(this.ebonyRailMat);
+        mats.add(this.ebonyFrameMat);
+        mats.add(this.whiteBaseMat);
+        mats.add(this.blackBaseMat);
+        mats.add(this.crystalTrimMat);
+        mats.add(this.crystalTrimCoreMat);
+        mats.add(this.crystalRimMat);
+        mats.add(this.crystalSubtleRimMat);
+        this.whiteGeoCache.forEach(g => geos.add(g));
+        geos.add(this.blackGeo);
+        this.keyPool.clear();
+        this.whiteGeoCache.clear();
         mats.forEach(m => {
             for (const v of Object.values(m)) if (v instanceof THREE.Texture) texs.add(v);
             m.dispose();
@@ -1793,7 +2538,7 @@ export class Piano3DScene {
         );
         key.flash = Math.max(key.flash, Math.min(1.1, strength));
 
-        resolveCoreColor(this.tmpCore, key.color);
+        this.computeParticlePalette(midi, hand);
         this.particles.spawnImpactBurst(
             key.x,
             DECK_Y + 0.02,
@@ -1801,8 +2546,8 @@ export class Piano3DScene {
             key.black ? BLACK_W : WHITE_W,
             this.trackUy,
             this.trackUz,
-            key.color,
-            this.tmpCore,
+            this.tmpPalMix,
+            this.tmpPalLift,
             strength,
             this.lastCrowdScale,
         );
@@ -1853,12 +2598,13 @@ export class Piano3DScene {
 
         const r = this.rewards[0];
         r.active = true;
-        r.text = text;
+        r.text = isMilestone ? `${text} ×${ev.combo}` : `¡${text}!`;
+        r.tilt = -r.tilt || 1;
         r.milestone = isMilestone;
         r.color = resolveAdaptiveHex(this.curPalette, ev.midi, ev.midi >= 60 ? 0 : 1);
         r.x = Math.max(-this.halfWidth + 2.4, Math.min(this.halfWidth - 2.4, key.x));
         r.age = 0;
-        r.duration = isMilestone ? 1.32 : 0.92;
+        r.duration = isMilestone ? 1.55 : 1.05;
     }
 
     // =========================================================================
@@ -1868,13 +2614,24 @@ export class Piano3DScene {
     private frame = (ts: number) => {
         if (this.disposed) return;
         this.raf = requestAnimationFrame(this.frame);
+        // Cap 3D render cadence to ~15 FPS while audio transcription runs so UI/worker stay responsive
+        if (this.transcribing && this.lastRenderTs > 0 && ts - this.lastRenderTs < 1000 / 15) {
+            return;
+        }
+        this.lastRenderTs = ts;
         const rawDt = (ts - this.lastFrame) / 1000;
-        const dt = Math.min(0.05, Math.max(0.001, rawDt));
+        const dt = Math.min(0.033, Math.max(0.001, rawDt));
         this.lastFrame = ts;
-        if (rawDt > 0 && rawDt < 0.5) this.fps += (1 / rawDt - this.fps) * 0.05;
-        this.adaptResolution(rawDt);
+        if (!this.transcribing) {
+            if (rawDt > 0 && rawDt < 0.5) this.fps += (1 / rawDt - this.fps) * 0.05;
+            this.adaptResolution(rawDt);
+        }
 
         try {
+            if (this.labelAtlasDirty && this.labelVisible) {
+                this.labelAtlasDirty = false;
+                this.redrawLabelAtlas();
+            }
             this.update(dt, ts / 1000);
             this.renderer.render(this.scene, this.camera);
             this.renderOverlay(dt, ts / 1000);
@@ -1903,7 +2660,7 @@ export class Piano3DScene {
             this.backdropMat.uniforms.uMix.value = eased;
         }
 
-        const palK = 1 - Math.exp(-dt * 5.2);
+        const palK = 1 - Math.exp(-dt * 8.0);
         lerpCompiledPalette(this.curPalette, this.tgtPalette, palK);
         this.syncAdaptiveLighting();
 
@@ -2053,7 +2810,6 @@ export class Piano3DScene {
         const song = player.song;
         const inSong = song !== null;
         const waiting = player.learnMode ? player.waitingFor : null;
-        const stiffness = 920;
         const keyCount = this.keys.length;
 
         let activeCount = 0;
@@ -2070,6 +2826,13 @@ export class Piano3DScene {
         const shiftTarget = this.shiftHeld ? 1 : 0;
         const shiftRate = shiftTarget > this.shiftLevel ? 28.0 : 13.0;
         this.shiftLevel += (shiftTarget - this.shiftLevel) * (1 - Math.exp(-dt * shiftRate));
+
+        // Optional lightweight wake-up light wave sweeping across 7 center keys (B3..A4)
+        const WAKE_WAVE_KEYS = [59, 60, 62, 64, 65, 67, 69] as const;
+        const wakeElapsed = this.wakeWaveStart >= 0 ? now - this.wakeWaveStart : -1;
+        if (wakeElapsed > 1.15) {
+            this.wakeWaveStart = -1;
+        }
 
         for (let idx = 0; idx < keyCount; idx++) {
             const k = this.keys[idx];
@@ -2109,6 +2872,40 @@ export class Piano3DScene {
                 }
             }
 
+            if (wakeElapsed >= 0 && wakeElapsed <= 1.15) {
+                const wIdx = WAKE_WAVE_KEYS.indexOf(k.midi as (typeof WAKE_WAVE_KEYS)[number]);
+                if (wIdx >= 0) {
+                    const localT = wakeElapsed - wIdx * 0.058;
+                    if (localT >= 0 && localT <= 0.56) {
+                        const u = localT / 0.56;
+                        const env = Math.sin(u * Math.PI);
+                        const waveLevel = env * env * 0.68;
+                        if (waveLevel > level) {
+                            level = waveLevel;
+                            resolveAdaptiveNoteColor(k.color, this.curPalette, k.midi, undefined, 0.25);
+                        }
+                        const bit = 1 << wIdx;
+                        if (u >= 0.28 && (this.wakeWaveBurstMask & bit) === 0) {
+                            this.wakeWaveBurstMask |= bit;
+                            k.flash = Math.max(k.flash, 0.42);
+                            this.computeParticlePalette(k.midi, undefined);
+                            this.particles.spawnMistPlume(
+                                k.x,
+                                DECK_Y + 0.03,
+                                HIT_Z,
+                                WHITE_W,
+                                this.trackUy,
+                                this.trackUz,
+                                this.tmpPalMix,
+                                this.tmpPalLift,
+                                0.55,
+                                0.85,
+                            );
+                        }
+                    }
+                }
+            }
+
             const isTarget = !!waiting && waiting.has(k.midi);
             if (isTarget) {
                 level = Math.max(level, 0.88 + 0.32 * pulse);
@@ -2120,15 +2917,7 @@ export class Piano3DScene {
             k.level = level + k.flash * 0.36;
             if (k.level > 0.1) activeCount++;
 
-            const target = down ? k.pressAngle : 0;
-            const damping = down ? 2 * Math.sqrt(stiffness) * 0.95 : 2 * Math.sqrt(stiffness) * 0.68;
-            const acc = stiffness * (target - k.angle) - damping * k.vel;
-            k.vel += acc * dt;
-            k.angle += k.vel * dt;
-            if (k.angle < -0.008) {
-                k.angle = -0.008;
-                k.vel = 0;
-            }
+            k.angle = stepKeyDepressionAngle(k.angle, down, k.pressAngle, dt);
             const dep = Math.max(0, Math.min(1, k.angle / k.pressAngle));
             k.group.rotation.x = k.angle;
             k.group.position.y = (k.black ? BLACK_Y : 0) - dep * (k.black ? PRESS_SINK_BLACK : PRESS_SINK_WHITE);
@@ -2143,12 +2932,13 @@ export class Piano3DScene {
         const crowdScale = 1.0 / Math.sqrt(Math.max(1, activeCount * 0.38));
         this.lastCrowdScale = crowdScale;
 
-        // Warm adaptive backdrop horizon breath + crimson felt strip warm lift
+        // Warm adaptive backdrop horizon breath + felt / adaptive crystal trim subtle lift
         const targetEnergy = activeCount === 0 ? 0 : Math.min(1, 0.30 + (activeCount - 1) * 0.22);
         this.horizonEnergy +=
             (targetEnergy - this.horizonEnergy) * (1 - Math.exp(-dt * (targetEnergy > this.horizonEnergy ? 6.2 : 2.1)));
         this.backdropMat.uniforms.uGlowEnergy.value = this.horizonEnergy;
         this.feltMat.emissiveIntensity = 0.22 + this.horizonEnergy * 0.55;
+        this.crystalTrimMat.emissiveIntensity = 0.24 + this.horizonEnergy * 0.46;
 
         // Lush, dense continuous stream of fine embers + rising light mist plumes while holding keys / Sustain
         for (let idx = 0; idx < keyCount; idx++) {
@@ -2189,7 +2979,7 @@ export class Piano3DScene {
             if (spawnEmbers > 0 || spawnMists > 0) {
                 k.emberAccum -= spawnEmbers;
                 k.mistAccum -= spawnMists;
-                resolveCoreColor(this.tmpCore, k.color);
+                this.computeParticlePalette(k.midi, k.activeHand);
                 const kw = k.black ? BLACK_W : WHITE_W;
 
                 for (let s = 0; s < spawnEmbers; s++) {
@@ -2200,8 +2990,8 @@ export class Piano3DScene {
                         kw,
                         this.trackUy,
                         this.trackUz,
-                        k.color,
-                        this.tmpCore,
+                        this.tmpPalMix,
+                        this.tmpPalLift,
                         emitStrength,
                         crowdScale,
                     );
@@ -2214,8 +3004,8 @@ export class Piano3DScene {
                         kw,
                         this.trackUy,
                         this.trackUz,
-                        k.color,
-                        this.tmpCore,
+                        this.tmpPalMix,
+                        this.tmpPalLift,
                         emitStrength,
                         crowdScale,
                     );
@@ -2272,10 +3062,10 @@ export class Piano3DScene {
                 }
             }
 
-            // Lift pressed/target key tint perceptually so dark indigo/blue/violet hues stay luminous (never muddy navy/maroon)
+            // Preserve vivid extracted wallpaper hue on active keys with only a subtle luminous lift on deep tones
             const lum = 0.2126 * k.color.r + 0.7152 * k.color.g + 0.0722 * k.color.b;
-            const liftAmt = lum < 0.38 ? 0.36 + (0.38 - lum) * 0.58 : 0.28;
-            this.tmpKeyTint.copy(k.color).lerp(KEY_TINT_LIFT, Math.min(0.62, liftAmt));
+            const liftAmt = lum < 0.22 ? 0.16 + (0.22 - lum) * 0.45 : 0.10;
+            this.tmpKeyTint.copy(k.color).lerp(KEY_TINT_LIFT, Math.min(0.28, liftAmt));
 
             if (!k.black) {
                 let leftDep = 0;
@@ -2305,8 +3095,8 @@ export class Piano3DScene {
                 k.mat.color.copy(this.tmpRestColor).lerp(WHITE_IVORY_SHADOW, shadowAmt);
                 if (k.level > 0.04) {
                     const tintAmt = isTarget
-                        ? Math.min(0.68, 0.44 + 0.22 * pulse)
-                        : Math.min(0.46, k.level * 0.36);
+                        ? Math.min(0.72, 0.48 + 0.22 * pulse)
+                        : Math.min(0.58, k.level * 0.48);
                     k.mat.color.lerp(this.tmpKeyTint, tintAmt);
                 }
 
@@ -2358,7 +3148,7 @@ export class Piano3DScene {
                 this.tmpRestColor.copy(BLACK_EBONY_BASE).multiplyScalar(0.90 + 0.10 * k.restShade);
                 k.mat.color.copy(this.tmpRestColor).lerp(BLACK_EBONY_PRESSED, myDep * 0.65);
                 if (k.level > 0.04) {
-                    const bTint = isTarget ? 0.46 + 0.24 * pulse : Math.min(0.32, k.level * 0.26);
+                    const bTint = isTarget ? 0.52 + 0.24 * pulse : Math.min(0.42, k.level * 0.34);
                     k.mat.color.lerp(this.tmpKeyTint, bTint);
                 }
             }
@@ -2805,7 +3595,7 @@ export class Piano3DScene {
             }
         }
 
-        // 3. Crisp, restrained floating studio feedback callouts (micro-callouts & milestones)
+        // 3. Joyful kinetic floating callouts (elastic pop-in + smooth drift-up fade, max one on screen)
         for (let i = 0; i < this.rewards.length; i++) {
             const r = this.rewards[i];
             if (!r.active) continue;
@@ -2815,59 +3605,70 @@ export class Piano3DScene {
                 r.active = false;
                 continue;
             }
-            const ease = 1 - Math.pow(1 - p, 2.3);
-            const lift = r.milestone ? 1.55 : 1.05;
-            const pt = this.projectToPx(r.x, DECK_Y + 1.55 + ease * lift, HIT_Z - 0.45);
+            const drift = 1 - Math.pow(1 - p, 3);
+            const lift = r.milestone ? 2.2 : 1.6;
+            const s = 2.0 + drift * lift;
+            const wy = DECK_Y + 0.35 + s * this.trackUy;
+            const wz = HIT_Z - 0.25 + s * this.trackUz;
+            const pt = this.projectToPx(r.x, wy, wz);
             if (!pt) continue;
+            const sx = Math.max(96, Math.min(w - 96, pt[0]));
+            const sy = Math.max(fadeStart + 34, pt[1]);
 
-            const fadeInEnd = r.milestone ? 0.14 : 0.16;
-            const holdEnd = r.milestone ? 0.58 : 0.48;
+            const fadeInEnd = 0.08;
+            const holdEnd = r.milestone ? 0.62 : 0.52;
             const alpha =
                 p < fadeInEnd
                     ? p / fadeInEnd
                     : p < holdEnd
                       ? 1
-                      : Math.pow(1 - (p - holdEnd) / (1 - holdEnd), 1.5);
+                      : Math.pow(1 - (p - holdEnd) / (1 - holdEnd), 1.6);
 
-            // Subtle crisp pop-in on milestones, calm gentle rise on micro-callouts
-            const popScale = r.milestone
-                ? p < 0.16
-                    ? 0.86 + 0.18 * (p / 0.16)
-                    : p < 0.30
-                      ? 1.04 - 0.04 * ((p - 0.16) / 0.14)
-                      : 1.0
-                : 0.96 + 0.04 * ease;
+            // Elastic overshoot pop-in (scale) + tiny tilt micro-kick that settles to 0
+            const popDur = r.milestone ? 0.24 : 0.2;
+            const k = Math.min(1, p / popDur);
+            const elastic = k >= 1 ? 1 : 1 - Math.pow(2, -9 * k) * Math.cos(k * Math.PI * 2.6);
+            const base = r.milestone ? 0.5 : 0.6;
+            const popScale = base + (1 - base) * elastic;
+            const tilt = (1 - elastic) * (r.milestone ? 0.11 : 0.07) * r.tilt;
 
             ctx.save();
             ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
-            ctx.translate(pt[0], pt[1]);
+            ctx.translate(sx, sy);
+            ctx.rotate(tilt);
             ctx.scale(popScale, popScale);
             ctx.textAlign = "center";
             ctx.textBaseline = "middle";
             ctx.lineJoin = "round";
 
+            const size = r.milestone ? 31 : 22;
+            ctx.font = `${r.milestone ? 900 : 800} ${size}px Inter, ui-sans-serif, system-ui, sans-serif`;
+
+            // a) Soft dark contact halo so text stays razor-readable over both bright and dark wallpapers
+            ctx.lineWidth = r.milestone ? 6 : 4.5;
+            ctx.strokeStyle = "rgba(6, 10, 18, 0.4)";
+            ctx.strokeText(r.text, 0, 1);
+
+            // b) Luminous vertical gloss gradient + soft colored glow (clean Frutiger-Aero studio energy)
+            const grad = ctx.createLinearGradient(0, -size * 0.55, 0, size * 0.55);
             if (r.milestone) {
-                ctx.font = "700 21px Inter, ui-sans-serif, system-ui, sans-serif";
-                ctx.lineWidth = 4.2;
-                ctx.strokeStyle = "rgba(8, 10, 18, 0.72)";
-                ctx.strokeText(r.text, 0, 0);
-                ctx.shadowColor = r.color;
-                ctx.shadowBlur = 16;
-                ctx.fillStyle = r.color;
-                ctx.fillText(r.text, 0, 0);
-                // Soft crisp incandescent highlight pass so text stays razor-readable on every wallpaper
-                ctx.shadowBlur = 0;
-                ctx.globalAlpha *= 0.42;
-                ctx.fillStyle = "#ffffff";
-                ctx.fillText(r.text, 0, 0);
+                grad.addColorStop(0, "#ffffff");
+                grad.addColorStop(0.45, "#fff8eb");
+                grad.addColorStop(1, r.color);
             } else {
-                ctx.font = "600 15px Inter, ui-sans-serif, system-ui, sans-serif";
-                ctx.lineWidth = 3.2;
-                ctx.strokeStyle = "rgba(8, 10, 18, 0.62)";
-                ctx.strokeText(r.text, 0, 0);
-                ctx.shadowColor = r.color;
-                ctx.shadowBlur = 10;
-                ctx.fillStyle = "rgba(247, 250, 255, 0.94)";
+                grad.addColorStop(0, "#ffffff");
+                grad.addColorStop(1, "#e8f8ff");
+            }
+            ctx.shadowColor = r.color;
+            ctx.shadowBlur = r.milestone ? 26 : 16;
+            ctx.fillStyle = grad;
+            ctx.fillText(r.text, 0, 0);
+
+            // c) Extra crisp luminous bloom core on milestones (aligned at 0,0 — zero ghosting)
+            if (r.milestone) {
+                ctx.shadowBlur = 0;
+                ctx.globalAlpha *= 0.35;
+                ctx.fillStyle = "#ffffff";
                 ctx.fillText(r.text, 0, 0);
             }
             ctx.restore();
